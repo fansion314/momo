@@ -75,9 +75,11 @@ describe('providerWatcher', () => {
     const cacheFile = path.join(h.workDir, 'proxies', md5(url))
     h.getRuntimeConfig.mockResolvedValue({ 'proxy-providers': { Airport: { type: 'http', url } } })
 
-    await startProxyProviderWatcher()
     mkdirSync(path.dirname(cacheFile), { recursive: true })
     writeFileSync(cacheFile, 'proxies:\n  - name: First\n')
+    await startProxyProviderWatcher()
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    writeFileSync(cacheFile, 'proxies:\n  - name: First updated\n')
     await vi.waitFor(() => expect(h.events).toEqual(['groupsUpdated', 'proxyProvidersUpdated']), {
       timeout: 3000
     })
