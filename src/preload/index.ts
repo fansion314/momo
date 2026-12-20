@@ -2,11 +2,6 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 
 // 允许的 invoke channels 白名单
 const validInvokeChannels = [
-  // macOS service
-  'macServiceStatus',
-  'macServiceLogs',
-  'installMacService',
-  'uninstallMacService',
   // Mihomo API
   'mihomoVersion',
   'mihomoCloseConnection',
@@ -104,14 +99,9 @@ const validInvokeChannels = [
   'quitWithoutCore',
   // System
   'triggerSysProxy',
-  'checkTunPermissions',
   'grantTunPermissions',
-  'manualGrantCorePermition',
-  'checkAdminPrivileges',
-  'restartAsAdmin',
   'checkMihomoCorePermissions',
   'requestTunPermissions',
-  'checkHighPrivilegeCore',
   'showTunPermissionDialog',
   'showErrorDialog',
   'openUWPTool',
@@ -119,11 +109,6 @@ const validInvokeChannels = [
   'getInterfaces',
   'setNativeTheme',
   'copyEnv',
-  // Update
-  'windowsUpdateState',
-  'checkWindowsUpdate',
-  'downloadWindowsUpdate',
-  'installWindowsUpdate',
   'getVersion',
   'platform',
   // Backup
@@ -145,6 +130,9 @@ const validInvokeChannels = [
   'subStoreFrontendPort',
   'subStoreSubs',
   'subStoreCollections',
+  'shouldUseSubStoreNativeView',
+  'showSubStoreView',
+  'hideSubStoreView',
   // Theme
   'resolveThemes',
   'fetchThemes',
@@ -164,6 +152,7 @@ const validInvokeChannels = [
   'triggerMainWindow',
   'showFloatingWindow',
   'closeFloatingWindow',
+  'recreateFloatingWindow',
   'showContextMenu',
   'setTitleBarOverlay',
   'setAlwaysOnTop',
@@ -199,7 +188,6 @@ const validInvokeChannels = [
 
 // 允许的 on/removeListener channels 白名单
 const validListenChannels = [
-  'windowsUpdateState',
   'mihomoLogs',
   'mihomoConnections',
   'mihomoTraffic',

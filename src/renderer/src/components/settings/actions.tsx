@@ -1,14 +1,13 @@
 import { Button, Tooltip } from '@heroui/react'
 import { createHeapSnapshot, quitApp, quitWithoutCore, resetAppConfig } from '@renderer/utils/ipc'
 import { useState } from 'react'
-import { platform, version } from '@renderer/utils/init'
+import { version } from '@renderer/utils/init'
 import { IoIosHelpCircle } from 'react-icons/io'
 import { getDriver } from '@renderer/App'
 import { useTranslation } from 'react-i18next'
 import SettingItem from '../base/base-setting-item'
 import SettingCard from '../base/base-setting-card'
 import BaseConfirmModal from '../base/base-confirm-modal'
-import WindowsUpdateConfig from './windows-update-config'
 
 const Actions: React.FC = () => {
   const { t } = useTranslation()
@@ -34,21 +33,11 @@ const Actions: React.FC = () => {
             {t('actions.guide.button')}
           </Button>
         </SettingItem>
-        {platform === 'win32' ? (
-          <WindowsUpdateConfig />
-        ) : (
-          <SettingItem
-            title={t('settings.systemPackageUpdates', {
-              context: platform === 'darwin' ? 'macos' : undefined
-            })}
-            wrapTitle
-            divider
-          >
-            <code className="min-w-0 text-right text-xs whitespace-normal break-words">
-              {platform === 'darwin' ? 'brew upgrade clash-momo mihomomo' : 'pacman -Syu'}
-            </code>
-          </SettingItem>
-        )}
+        <SettingItem title={t('settings.systemPackageUpdates')} wrapTitle divider>
+          <code className="min-w-0 text-right text-xs whitespace-normal break-words">
+            pacman -Syu
+          </code>
+        </SettingItem>
         <SettingItem
           title={t('actions.reset.title')}
           actions={

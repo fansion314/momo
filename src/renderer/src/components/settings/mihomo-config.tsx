@@ -13,12 +13,11 @@ import {
 import { MdDeleteForever } from 'react-icons/md'
 import { BiCopy, BiDownload, BiKey } from 'react-icons/bi'
 import { IoIosHelpCircle } from 'react-icons/io'
-import { platform, version } from '@renderer/utils/init'
+import { version } from '@renderer/utils/init'
 import { useTranslation } from 'react-i18next'
 import { DEFAULT_YAML_MAX_ALIAS_COUNT } from '../../../../shared/appConfig'
 import SettingItem from '../base/base-setting-item'
 import SettingCard from '../base/base-setting-card'
-import MacosServiceConfig from './macos-service-config'
 
 interface SsidProfileEntry {
   ssid: string
@@ -49,7 +48,6 @@ const MihomoConfig: React.FC = () => {
     userAgent,
     subscriptionTimeout = 30000,
     yamlMaxAliasCount = DEFAULT_YAML_MAX_ALIAS_COUNT,
-    mihomoCpuPriority = 'PRIORITY_NORMAL',
     coreStartupMode = 'log',
     proxyCols = 'auto',
     ssidProfileMap = {},
@@ -134,8 +132,7 @@ const MihomoConfig: React.FC = () => {
     )
   }
   return (
-    <SettingCard>
-      {platform === 'darwin' && <MacosServiceConfig />}
+    <SettingCard title={t('mihomo.title')}>
       <SettingItem title={t('mihomo.userAgent')} divider>
         <Input
           size="sm"
@@ -370,38 +367,6 @@ const MihomoConfig: React.FC = () => {
           <SelectItem key="4">{t('mihomo.proxyColumns.four')}</SelectItem>
         </Select>
       </SettingItem>
-      {platform === 'win32' && (
-        <SettingItem title={t('mihomo.cpuPriority.title')} divider>
-          <Select
-            classNames={{ trigger: 'data-[hover=true]:bg-default-200' }}
-            className="w-37.5"
-            size="sm"
-            selectedKeys={new Set([mihomoCpuPriority])}
-            disallowEmptySelection={true}
-            onSelectionChange={async (v) => {
-              try {
-                await patchAppConfig({
-                  mihomoCpuPriority: v.currentKey as Priority
-                })
-                await restartCore()
-              } catch (e) {
-                toast.error(String(e))
-              }
-            }}
-          >
-            <SelectItem key="PRIORITY_HIGHEST">{t('mihomo.cpuPriority.realtime')}</SelectItem>
-            <SelectItem key="PRIORITY_HIGH">{t('mihomo.cpuPriority.high')}</SelectItem>
-            <SelectItem key="PRIORITY_ABOVE_NORMAL">
-              {t('mihomo.cpuPriority.aboveNormal')}
-            </SelectItem>
-            <SelectItem key="PRIORITY_NORMAL">{t('mihomo.cpuPriority.normal')}</SelectItem>
-            <SelectItem key="PRIORITY_BELOW_NORMAL">
-              {t('mihomo.cpuPriority.belowNormal')}
-            </SelectItem>
-            <SelectItem key="PRIORITY_LOW">{t('mihomo.cpuPriority.low')}</SelectItem>
-          </Select>
-        </SettingItem>
-      )}
       <SettingItem
         title={t('mihomo.coreStartupMode.title')}
         actions={
@@ -547,7 +512,8 @@ const MihomoConfig: React.FC = () => {
         />
       </SettingItem>
       <SettingItem title={t('mihomo.pauseSSID.title')}>
-        {pauseSSIDInput.join('') !== pauseSSID.join('') && (
+        {(pauseSSIDInput.length !== pauseSSID.length ||
+          pauseSSIDInput.some((ssid, index) => ssid !== pauseSSID[index])) && (
           <Button
             size="sm"
             color="primary"

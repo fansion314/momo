@@ -11,14 +11,13 @@ import {
   Tabs,
   Tooltip
 } from '@heroui/react'
-import { BiCopy, BiSolidFileImport } from 'react-icons/bi'
+import { BiSolidFileImport } from 'react-icons/bi'
 import useSWR from 'swr'
 import {
   applyTheme,
   checkAutoRun,
   closeFloatingWindow,
   closeTrayIcon,
-  copyEnv,
   disableAutoRun,
   enableAutoRun,
   fetchThemes,
@@ -26,6 +25,7 @@ import {
   importThemes,
   relaunchApp,
   readImageFileDataURL,
+  recreateFloatingWindow,
   resolveThemes,
   showFloatingWindow,
   showTrayIcon,
@@ -84,6 +84,7 @@ const GeneralConfig: React.FC = () => {
     disableTray = false,
     swapTrayClick = false,
     disableTrayIconColor = false,
+    trayTrafficFontSize = 'small',
     trayTrafficTextColor = 'auto',
     customTrayIcon = '',
     customTrayIcons = {},
@@ -95,18 +96,14 @@ const GeneralConfig: React.FC = () => {
     useWindowFrame = false,
     rememberSelectedSiderCard = false,
     lockSiderCards = false,
-    autoQuitWithoutCore = false,
-    autoQuitWithoutCoreDelay = 60,
     customTheme = 'default.css',
-    envType = [platform === 'win32' ? 'powershell' : 'bash'],
     autoUpdateProfileOnStart = true,
     githubProxy = 'auto',
     appTheme = 'system',
     language = 'zh-CN',
     triggerMainWindowBehavior = 'show',
     hideConnectionCardWave = false,
-    zoomFactor = 1,
-    disableAppLog = false
+    zoomFactor = 1
   } = appConfig || {}
 
   const isCustomGithubProxy =
@@ -277,7 +274,8 @@ const GeneralConfig: React.FC = () => {
             selectedKeys={[language]}
             aria-label={t('settings.language')}
             onSelectionChange={async (v) => {
-              const newLang = Array.from(v)[0] as 'zh-CN' | 'zh-TW' | 'en-US' | 'ru-RU' | 'fa-IR'
+              const newLang = Array.from(v)[0] as
+                'zh-CN' | 'zh-TW' | 'en-US' | 'ru-RU' | 'fa-IR' | 'ar-SA'
               await patchAppConfig({ language: newLang })
               i18n.changeLanguage(newLang)
             }}
@@ -287,6 +285,7 @@ const GeneralConfig: React.FC = () => {
             <SelectItem key="zh-TW">繁體中文 (台灣)</SelectItem>
             <SelectItem key="ru-RU">Русский</SelectItem>
             <SelectItem key="fa-IR">فارسی</SelectItem>
+            <SelectItem key="ar-SA">العربية</SelectItem>
           </Select>
         </SettingItem>
         <SettingItem title={t('settings.autoStart')} divider>
@@ -314,6 +313,15 @@ const GeneralConfig: React.FC = () => {
               } finally {
                 mutateEnable()
               }
+            }}
+          />
+        </SettingItem>
+        <SettingItem title={t('settings.silentStart')} divider>
+          <Switch
+            size="sm"
+            isSelected={silentStart}
+            onValueChange={(v) => {
+              patchAppConfig({ silentStart: v })
             }}
           />
         </SettingItem>
@@ -361,19 +369,10 @@ const GeneralConfig: React.FC = () => {
             />
           </SettingItem>
         )}
-        <SettingItem title={t('settings.silentStart')} divider>
-          <Switch
-            size="sm"
-            isSelected={silentStart}
-            onValueChange={(v) => {
-              patchAppConfig({ silentStart: v })
-            }}
-          />
-        </SettingItem>
         <SettingItem
-          title={t('settings.autoQuitWithoutCore')}
+          title={t('settings.disableHardwareAcceleration')}
           actions={
-            <Tooltip content={t('settings.autoQuitWithoutCoreTooltip')}>
+            <Tooltip content={t('settings.disableHardwareAccelerationTooltip')}>
               <Button isIconOnly size="sm" variant="light">
                 <IoIosHelpCircle className="text-lg" />
               </Button>
@@ -383,81 +382,26 @@ const GeneralConfig: React.FC = () => {
         >
           <Switch
             size="sm"
-            isSelected={autoQuitWithoutCore}
+            isSelected={disableHardwareAcceleration}
+            isDisabled={isRelaunching}
             onValueChange={(v) => {
-              patchAppConfig({ autoQuitWithoutCore: v })
+              if (isRelaunching) return
+              setPendingHardwareAccelValue(v)
+              setShowHardwareAccelConfirm(true)
             }}
           />
         </SettingItem>
-        {autoQuitWithoutCore && (
-          <>
-            <SettingItem title={t('settings.autoQuitWithoutCoreDelay')} divider>
-              <div className="flex items-center gap-2">
-                <Input
-                  size="sm"
-                  className="w-25"
-                  type="number"
-                  value={autoQuitWithoutCoreDelay.toString()}
-                  onValueChange={async (v: string) => {
-                    const num = parseInt(v)
-                    if (!isNaN(num)) {
-                      await patchAppConfig({ autoQuitWithoutCoreDelay: num })
-                    }
-                  }}
-                  onBlur={async (e) => {
-                    const minDelay = 0
-                    let num = parseInt(e.target.value)
-                    if (isNaN(num)) num = minDelay
-                    if (num < minDelay) num = minDelay
-                    await patchAppConfig({ autoQuitWithoutCoreDelay: num })
-                  }}
-                />
-                <span className="text-default-500">{t('common.seconds')}</span>
-              </div>
-            </SettingItem>
-          </>
-        )}
-        <SettingItem
-          title={t('settings.envType')}
-          actions={envType.map((type) => (
-            <Button
-              key={type}
-              title={type}
-              isIconOnly
-              size="sm"
-              variant="light"
-              onPress={() => copyEnv(type)}
-            >
-              <BiCopy className="text-lg" />
-            </Button>
-          ))}
-          divider
-        >
-          <Select
-            classNames={{ trigger: 'data-[hover=true]:bg-default-200' }}
-            className="w-37.5"
+        <SettingItem title={t('settings.disableAnimations')}>
+          <Switch
             size="sm"
-            selectionMode="multiple"
-            selectedKeys={new Set(envType)}
-            aria-label={t('settings.envType')}
-            disallowEmptySelection={true}
-            onSelectionChange={async (v) => {
-              try {
-                await patchAppConfig({
-                  envType: Array.from(v) as ('bash' | 'cmd' | 'powershell' | 'fish' | 'nushell')[]
-                })
-              } catch (e) {
-                toast.error(String(e))
-              }
+            isSelected={disableAnimations}
+            onValueChange={async (v) => {
+              await patchAppConfig({ disableAnimations: v })
             }}
-          >
-            <SelectItem key="bash">Bash</SelectItem>
-            <SelectItem key="cmd">CMD</SelectItem>
-            <SelectItem key="powershell">PowerShell</SelectItem>
-            <SelectItem key="fish">Fish</SelectItem>
-            <SelectItem key="nushell">Nushell</SelectItem>
-          </Select>
+          />
         </SettingItem>
+      </SettingCard>
+      <SettingCard title={t('settings.appearance')}>
         <SettingItem title={t('settings.showFloatingWindow')} divider>
           <Switch
             size="sm"
@@ -492,10 +436,7 @@ const GeneralConfig: React.FC = () => {
                   isSelected={floatingWindowCompatMode}
                   onValueChange={async (v) => {
                     await patchAppConfig({ floatingWindowCompatMode: v })
-                    closeFloatingWindow()
-                    setTimeout(() => {
-                      showFloatingWindow()
-                    }, 100)
+                    recreateFloatingWindow()
                   }}
                 />
                 <Tooltip content={t('settings.floatingWindowCompatModeTooltip')}>
@@ -547,6 +488,24 @@ const GeneralConfig: React.FC = () => {
                 }}
               />
             </SettingItem>
+            {platform === 'darwin' && showTraffic && (
+              <SettingItem title={t('settings.trayTrafficFontSize')} divider>
+                <Tabs
+                  size="sm"
+                  color="primary"
+                  selectedKey={trayTrafficFontSize}
+                  onSelectionChange={(key) => {
+                    void patchAppConfig({
+                      trayTrafficFontSize: key as 'small' | 'medium' | 'large'
+                    })
+                  }}
+                >
+                  <Tab key="small" title={t('settings.trayTrafficFontSizeSmall')} />
+                  <Tab key="medium" title={t('settings.trayTrafficFontSizeMedium')} />
+                  <Tab key="large" title={t('settings.trayTrafficFontSizeLarge')} />
+                </Tabs>
+              </SettingItem>
+            )}
             {platform === 'darwin' && showTraffic && (
               <SettingItem title={t('settings.trayTrafficTextColor')} divider>
                 <Tabs
@@ -768,24 +727,6 @@ const GeneralConfig: React.FC = () => {
             }}
           />
         </SettingItem>
-        <SettingItem title={t('settings.disableAnimations')} divider>
-          <Switch
-            size="sm"
-            isSelected={disableAnimations}
-            onValueChange={async (v) => {
-              await patchAppConfig({ disableAnimations: v })
-            }}
-          />
-        </SettingItem>
-        <SettingItem title={t('settings.disableAppLog')} divider>
-          <Switch
-            size="sm"
-            isSelected={disableAppLog}
-            onValueChange={async (v) => {
-              await patchAppConfig({ disableAppLog: v })
-            }}
-          />
-        </SettingItem>
         <SettingItem title={t('settings.triggerMainWindowBehavior')} divider>
           <Tabs
             size="sm"
@@ -805,28 +746,6 @@ const GeneralConfig: React.FC = () => {
             isSelected={hideConnectionCardWave}
             onValueChange={async (v) => {
               await patchAppConfig({ hideConnectionCardWave: v })
-            }}
-          />
-        </SettingItem>
-        <SettingItem
-          title={t('settings.disableHardwareAcceleration')}
-          actions={
-            <Tooltip content={t('settings.disableHardwareAccelerationTooltip')}>
-              <Button isIconOnly size="sm" variant="light">
-                <IoIosHelpCircle className="text-lg" />
-              </Button>
-            </Tooltip>
-          }
-          divider
-        >
-          <Switch
-            size="sm"
-            isSelected={disableHardwareAcceleration}
-            isDisabled={isRelaunching}
-            onValueChange={(v) => {
-              if (isRelaunching) return
-              setPendingHardwareAccelValue(v)
-              setShowHardwareAccelConfirm(true)
             }}
           />
         </SettingItem>

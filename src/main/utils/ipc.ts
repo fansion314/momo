@@ -3,13 +3,6 @@ import v8 from 'v8'
 import { readFile } from 'fs/promises'
 import { app, ipcMain } from 'electron'
 import i18next from 'i18next'
-import { registerWindowsUpdateIpc } from '../resolve/windows-updater'
-import {
-  macServiceStatus,
-  installMacService,
-  uninstallMacService,
-  macServiceLogs
-} from '../core/macos-service'
 import type { McpAgent } from '../../shared/mcp-agents'
 import {
   mihomoChangeProxy,
@@ -49,7 +42,7 @@ import {
   getProfileImportInfo,
   getFileStr,
   setFileStr,
-  setProfileStr,
+  saveProfileStr,
   updateProfileItem,
   setProfileConfig,
   getOverrideConfig,
@@ -72,16 +65,16 @@ import {
   subStorePort
 } from '../resolve/server'
 import {
+  shouldUseSubStoreNativeView,
+  showSubStoreView,
+  hideSubStoreView
+} from '../resolve/substoreView'
+import {
   quitWithoutCore,
   restartCore,
-  checkTunPermissions,
   grantTunPermissions,
-  manualGrantCorePermition,
-  checkAdminPrivileges,
-  restartAsAdmin,
   checkMihomoCorePermissions,
   requestTunPermissions,
-  checkHighPrivilegeCore,
   showTunPermissionDialog,
   showErrorDialog
 } from '../core/manager'
@@ -139,7 +132,12 @@ import {
 import { subStoreCollections, subStoreSubs } from '../core/subStoreApi'
 import { exportGistAgeSecretKey, generateGistAgeKeyPair, getGistUrl } from '../resolve/gistApi'
 import { startMonitor } from '../resolve/trafficMonitor'
-import { closeFloatingWindow, showContextMenu, showFloatingWindow } from '../resolve/floatingWindow'
+import {
+  closeFloatingWindow,
+  recreateFloatingWindow,
+  showContextMenu,
+  showFloatingWindow
+} from '../resolve/floatingWindow'
 import { addProfileUpdater, removeProfileUpdater } from '../core/profileUpdater'
 import {
   previewPlugin,
@@ -300,7 +298,8 @@ const asyncHandlers: Record<string, AsyncFn> = {
   getProfileItem,
   getProfileStr,
   getProfileImportInfo,
-  setProfileStr,
+  // 渲染进程的写入都是用户手动改的内容，写入前先校验
+  setProfileStr: saveProfileStr,
   addProfileItem,
   removeProfileItem,
   updateProfileItem,
@@ -350,19 +349,10 @@ const asyncHandlers: Record<string, AsyncFn> = {
   startMonitor,
   quitWithoutCore,
   // System
-  macServiceStatus,
-  macServiceLogs,
-  installMacService,
-  uninstallMacService,
   triggerSysProxy,
-  checkTunPermissions,
   grantTunPermissions,
-  manualGrantCorePermition,
-  checkAdminPrivileges,
-  restartAsAdmin,
   checkMihomoCorePermissions,
   requestTunPermissions,
-  checkHighPrivilegeCore,
   showTunPermissionDialog,
   showErrorDialog,
   openUWPTool,
@@ -386,6 +376,8 @@ const asyncHandlers: Record<string, AsyncFn> = {
   downloadSubStore,
   subStoreSubs,
   subStoreCollections,
+  shouldUseSubStoreNativeView,
+  showSubStoreView,
   // Theme
   resolveThemes,
   fetchThemes,
@@ -401,6 +393,7 @@ const asyncHandlers: Record<string, AsyncFn> = {
   // Floating Window
   showFloatingWindow,
   closeFloatingWindow,
+  recreateFloatingWindow,
   showContextMenu,
   // Plugin
   getPluginConfig,
@@ -435,6 +428,7 @@ const syncHandlers: Record<string, SyncFn> = {
   platform: () => process.platform,
   subStorePort: () => subStorePort,
   subStoreFrontendPort: () => subStoreFrontendPort,
+  hideSubStoreView,
   updateTrayIconImmediate,
   showMainWindow,
   closeMainWindow,
@@ -454,7 +448,6 @@ const syncHandlers: Record<string, SyncFn> = {
 }
 
 export function registerIpcMainHandlers(): void {
-  registerWindowsUpdateIpc()
   registerHandlers(asyncHandlers, true)
   registerHandlers(syncHandlers, false)
 }

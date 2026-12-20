@@ -12,7 +12,9 @@ import {
   getProfileConfig,
   getProfileItem,
   getProfileStr,
+  parseProfileContent,
   removeProfileItem,
+  saveProfileStr,
   updateProfileConfig,
   updateProfileItem,
   upsertPluginProfile,
@@ -259,6 +261,40 @@ describe('remote profile candidate validation', () => {
     ).resolves.toMatchObject({ id: 'remote' })
   })
 
+  const htmlPage = [
+    '<!doctype html>',
+    '<html lang="en">',
+    '<head>',
+    '<meta charset="utf-8">',
+    '<title>Just a moment...</title>',
+    '</head>',
+    '<body>Checking your browser: please wait</body>',
+    '</html>',
+    ''
+  ].join('\n')
+
+  it('reports an HTML page from the subscription server as such (#855)', async () => {
+    mocks.axiosGet.mockResolvedValue({
+      status: 200,
+      data: htmlPage,
+      headers: { 'content-type': 'text/html' }
+    })
+
+    await expect(
+      createProfile({ id: 'remote', type: 'remote', name: 'Remote', url: 'https://example.test' })
+    ).rejects.toThrow('returned a web page instead of a profile')
+    expect(readFileSync(join(testDir, 'profiles', 'remote.yaml'), 'utf8')).toBe(oldProfile)
+  })
+
+  it.each([htmlPage, htmlPage.toUpperCase(), '<HTML><body>error</body></HTML>'])(
+    'recognizes a saved HTML page whatever its case (#855)',
+    async (content) => {
+      await expect(parseProfileContent('remote', content)).rejects.toThrow(
+        'contains HTML instead of YAML'
+      )
+    }
+  )
+
   it('keeps the last-known-good profile when semantic validation fails', async () => {
     mocks.checkProfileConfig.mockRejectedValueOnce(new Error("proxy 'missing-group' not found"))
 
@@ -285,6 +321,39 @@ describe('remote profile candidate validation', () => {
     expect(mocks.checkProfileConfig).toHaveBeenCalledOnce()
     expect(readFileSync(join(testDir, 'profiles', 'remote.yaml'), 'utf8')).toBe(newProfile)
     expect(mocks.hotReload).toHaveBeenCalledOnce()
+  })
+})
+
+describe('profile content edited in the UI (#2299)', () => {
+  it('keeps the old file and skips the reload when the core rejects the edited content', async () => {
+    mocks.checkProfileConfig.mockRejectedValueOnce(
+      new Error('proxy 0: decode reality public-key failed')
+    )
+
+    await expect(saveProfileStr('remote', newProfile)).rejects.toThrow(
+      'decode reality public-key failed'
+    )
+
+    expect(readFileSync(join(testDir, 'profiles', 'remote.yaml'), 'utf8')).toBe(oldProfile)
+    expect(mocks.generateProfile).toHaveBeenCalledWith(
+      undefined,
+      expect.objectContaining({ profileId: 'remote', updateRuntimeConfig: false })
+    )
+    expect(mocks.hotReload).not.toHaveBeenCalled()
+    expect(mocks.restartCore).not.toHaveBeenCalled()
+  })
+
+  it('writes and hot-reloads the current profile once the core accepts it', async () => {
+    await saveProfileStr('remote', newProfile)
+
+    expect(mocks.checkProfileConfig).toHaveBeenCalledOnce()
+    expect(readFileSync(join(testDir, 'profiles', 'remote.yaml'), 'utf8')).toBe(newProfile)
+    expect(mocks.hotReload).toHaveBeenCalledOnce()
+  })
+
+  it('rejects an unknown profile id without writing anything', async () => {
+    await expect(saveProfileStr('missing', newProfile)).rejects.toThrow('missing')
+    expect(existsSync(join(testDir, 'profiles', 'missing.yaml'))).toBe(false)
   })
 })
 
@@ -470,6 +539,45 @@ describe('remote profile import metadata', () => {
       name: 'my-profile',
       home: 'https://example.test/home'
     })
+  })
+})
+
+describe('substore URL resolution (#2339)', () => {
+  const relative = '/download/collection/all2'
+
+  it('resolves a relative Sub-Store path against the Sub-Store port', async () => {
+    const expected = 'http://127.0.0.1:8299/download/collection/all2?target=ClashMeta&noCache=true'
+
+    await getProfileImportInfo({
+      url: relative,
+      useProxy: false,
+      substore: true,
+      allowFixedInterval: false
+    })
+    expect(mocks.axiosHead).toHaveBeenCalledWith(expected, expect.anything())
+
+    await addProfileItem({ type: 'remote', name: 'Sub-Store', substore: true, url: relative })
+    expect(mocks.axiosGet).toHaveBeenCalledWith(expected, expect.anything())
+  })
+
+  it('accepts a full Sub-Store URL instead of throwing Invalid URL', async () => {
+    const full = 'http://127.0.0.1:38324/download/collection/all2?target=ClashMeta'
+    const expected = 'http://127.0.0.1:38324/download/collection/all2?target=ClashMeta&noCache=true'
+
+    await expect(
+      getProfileImportInfo({
+        url: full,
+        useProxy: false,
+        substore: true,
+        allowFixedInterval: false
+      })
+    ).resolves.toMatchObject({ name: 'all2' })
+    expect(mocks.axiosHead).toHaveBeenCalledWith(expected, expect.anything())
+
+    await expect(
+      addProfileItem({ type: 'remote', name: 'Sub-Store', substore: true, url: full })
+    ).resolves.toMatchObject({ substore: true, url: full })
+    expect(mocks.axiosGet).toHaveBeenCalledWith(expected, expect.anything())
   })
 })
 

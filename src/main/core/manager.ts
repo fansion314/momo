@@ -4,9 +4,8 @@ import { readFile, mkdir, rm } from 'fs/promises'
 import { promisify } from 'util'
 import { setTimeout as delay } from 'timers/promises'
 import path from 'path'
-import os from 'os'
 import { existsSync, watch, type FSWatcher as NodeFSWatcher } from 'fs'
-import { dialog, ipcMain } from 'electron'
+import { dialog, ipcMain, net } from 'electron'
 import { mainWindow, enterLightweightMode } from '../window'
 import {
   getAppConfig,
@@ -27,10 +26,10 @@ import {
 import { uploadRuntimeConfigIfChanged } from '../resolve/gistApi'
 import { ensureRuntimeFiles } from '../utils/init'
 import { parseAgeSecretKeys } from '../utils/age'
+import { parse } from '../utils/yaml'
 import i18next from '../../shared/i18n'
 import { managerLogger } from '../utils/logger'
 import { createCoreLogWritableStream } from '../utils/logFile'
-import { parse } from '../utils/yaml'
 import { dismissNotification, showNotification } from '../utils/notification'
 import {
   startMihomoTraffic,
@@ -50,63 +49,81 @@ import { syncControlDnsAfterApply, type DnsOverrideGuardResult } from './dnsOver
 import { syncSmartModelToTestDir } from './smartModel'
 import {
   checkAdminRestartForTun as checkAdminRestartForTunWithRestart,
-  getSessionAdminStatus,
   setStopCoreBeforeAdminRestart
 } from './permissions'
 import {
   cleanupSocketFile,
-  cleanupWindowsNamedPipes,
-  validateWindowsPipeAccess,
+  isInaccessibleCoreProcess,
   waitForCoreReady,
   verifyProcessOwner
 } from './process'
-import { setPublicDNS, recoverDNS } from './dns'
-import {
-  connectMacService,
-  isMacServiceActive,
-  macServiceRequest,
-  macServiceStatus,
-  stopMacServiceCore,
-  setMacServiceTransition,
-  validateMacCore,
-  expectMacServiceCore,
-  restoreMacServiceNetwork
-} from './macos-service'
-import { createMacCoreSnapshot, referencedUserResourceDirectories } from './macos-snapshot'
-import { startMacExternalController, stopMacExternalController } from './macos-controller'
+import { setPublicDNS } from './dns'
 import { parseTailscaleLog } from './tailscale-auth'
+import { startProxyProviderWatcher, stopProxyProviderWatcher } from './providerWatcher'
 
 // 重新导出权限相关函数
 export {
   initAdminStatus,
   getSessionAdminStatus,
-  checkAdminPrivileges,
   checkMihomoCorePermissions,
   checkHighPrivilegeCore,
   grantTunPermissions,
   restartAsAdmin,
   requestTunPermissions,
   showTunPermissionDialog,
-  showErrorDialog,
-  checkTunPermissions,
-  manualGrantCorePermition
+  showErrorDialog
 } from './permissions'
 
-export { getDefaultDevice } from './dns'
-
 const execFilePromise = promisify(execFile)
-const ctlParam = process.platform === 'win32' ? '-ext-ctl-pipe' : '-ext-ctl-unix'
+const ctlParam = '-ext-ctl-unix'
 const coreHookTimeout = 30000
 const automaticRestartDelay = 750
 // macOS 释放 utun 通常需要 1-2 秒；等待 3 秒后再升级为 SIGKILL，
 // 避免新核心启动时旧核心仍占用虚拟网卡。
 const coreShutdownTimeout = 6000
-const resumeReloadDelay = 5000
 // 同一次失败内核可能连打多行，10 秒内只提示一次，避免弹窗刷屏
 const tunFailureReportInterval = 10000
+const tunRecoveryDelay = 2000
+const tunOfflineMaxChecks = 5
 const coreProcessNames = ['mihomomo'] as const
 const tailscaleAuthNotificationKeyPrefix = 'tailscale-auth:'
-const directCoreLogLineLimit = 16 * 1024
+const coreOutputLineLimit = 16 * 1024
+const resourcePathKeys = new Set([
+  'path',
+  'certificate',
+  'private-key',
+  'client-auth-cert',
+  'ech-key'
+])
+
+function referencedResourceDirectories(value: unknown, baseDir: string): string[] {
+  const directories = new Set<string>()
+
+  const visit = (item: unknown): void => {
+    if (!item || typeof item !== 'object') return
+    for (const [key, nested] of Object.entries(item)) {
+      if (key === 'custom-certifactes' && Array.isArray(nested)) {
+        nested.forEach((certificate) => visit({ certificate }))
+        continue
+      }
+      if (
+        resourcePathKeys.has(key) &&
+        typeof nested === 'string' &&
+        nested &&
+        !nested.includes('\n') &&
+        !nested.includes('-----BEGIN') &&
+        !nested.includes('://')
+      ) {
+        directories.add(path.dirname(path.resolve(baseDir, nested)))
+        continue
+      }
+      visit(nested)
+    }
+  }
+
+  visit(value)
+  return [...directories]
+}
 
 // 核心进程状态
 interface CoreProcessWatchdog {
@@ -115,15 +132,25 @@ interface CoreProcessWatchdog {
 }
 
 let child: ChildProcess | null = null
-let managedCoreRunning = false
+const managedCoreRunning = false
 let coreProcessWatchdog: CoreProcessWatchdog | null = null
 let isRestarting = false
 let coreOperationPhase: 'initializing' | 'ready' | 'blocked' | 'shutting-down' = 'ready'
 let coreOperationTail: Promise<void> = Promise.resolve()
 let pendingRestart: Promise<void> | null = null
+let queuedRestart: QueuedRestart | null = null
+
+// 排队中的下一次重启：restartCore() 在已有重启进行时改用它，避免请求被静默丢弃
+interface QueuedRestart {
+  forceStop: boolean
+  promise: Promise<void>
+  resolve: () => void
+  reject: (reason?: unknown) => void
+}
 let cancelActiveStartup: ((reason: Error) => void) | null = null
 let automaticRestartController: AbortController | null = null
-let resumeReloadTimer: NodeJS.Timeout | null = null
+let activeTunErrorDispose: (() => void) | null = null
+let activeCoreListenersDispose: (() => void) | null = null
 const notifiedTailscaleAuthKeys = new Set<string>()
 const tailscaleAuthKeysByName = new Map<string, Set<string>>()
 let directCoreLogLineBuffer = ''
@@ -144,6 +171,7 @@ interface CoreStartupHook {
 interface CoreHookWaiter {
   promise: Promise<void>
   attachProcess: (process: ChildProcess) => void
+  dispose: () => void
 }
 
 export function hasCoreProcess(): boolean {
@@ -288,23 +316,34 @@ function notifyTailscaleLog(line: string): void {
   })
 }
 
-function handleDirectCoreLogData(data: Buffer | string): void {
-  const text = data.toString().replaceAll('\r\n', '\n')
-  const combined = directCoreLogLineBuffer + text
+function consumeLineChunks(
+  buffer: string,
+  chunk: Buffer | string,
+  maxBufferLen: number,
+  onLine: (line: string) => void
+): string {
+  const combined = (buffer + chunk.toString()).replaceAll('\r\n', '\n')
   const lines = combined.split('\n')
+  let nextBuffer = ''
 
   if (combined.endsWith('\n')) {
-    directCoreLogLineBuffer = ''
+    lines.pop()
   } else {
-    directCoreLogLineBuffer = lines.pop() ?? ''
-    if (directCoreLogLineBuffer.length > directCoreLogLineLimit) {
-      directCoreLogLineBuffer = directCoreLogLineBuffer.slice(-directCoreLogLineLimit)
-    }
+    const remaining = lines.pop() ?? ''
+    nextBuffer = remaining.length > maxBufferLen ? remaining.slice(-maxBufferLen) : remaining
   }
 
-  for (const line of lines) {
-    notifyTailscaleLog(line)
-  }
+  for (const line of lines) onLine(line)
+  return nextBuffer
+}
+
+function handleDirectCoreLogData(data: Buffer | string): void {
+  directCoreLogLineBuffer = consumeLineChunks(
+    directCoreLogLineBuffer,
+    data,
+    coreOutputLineLimit,
+    notifyTailscaleLog
+  )
 }
 
 function flushDirectCoreLogNotifications(): void {
@@ -334,7 +373,7 @@ function clearTailscaleAuthNotifications(name?: string): void {
 }
 
 function hookTouchCommand(file: string): string {
-  return process.platform === 'win32' ? `type nul > "${file}"` : `: > ${shellQuote(file)}`
+  return `: > ${shellQuote(file)}`
 }
 
 function coreHookDir(): string {
@@ -424,6 +463,10 @@ function createCoreHookWaiter(hook: CoreStartupHook): CoreHookWaiter {
     attachProcess: (process) => {
       attachedProcess = process
       attachedProcess.once('close', handleClose)
+    },
+    dispose: () => {
+      completed = true
+      cleanup()
     }
   }
 }
@@ -455,6 +498,12 @@ async function stopPidFileCore(): Promise<void> {
             // ignore
           }
         }
+      } else if (await isInaccessibleCoreProcess(pid)) {
+        // 提权内核只能由管理员结束：保留 core.pid，以管理员身份运行时再结束它
+        managerLogger.warn(
+          `PID ${pid} is a core running with higher privileges and cannot be stopped without admin rights`
+        )
+        return
       } else {
         managerLogger.info(`PID ${pid} is not a known mihomo process, skipping kill`)
       }
@@ -485,16 +534,6 @@ export function cleanupCoreWatcher(): void {
 
 // 动态生成 IPC 路径
 export const getMihomoIpcPath = (): string => {
-  if (process.platform === 'win32') {
-    const isAdmin = getSessionAdminStatus()
-    const sessionId = process.env.SESSIONNAME || process.env.USERNAME || 'default'
-    const processId = process.pid
-
-    return isAdmin
-      ? `\\\\.\\pipe\\ClashMomo\\mihomo-admin-${sessionId}-${processId}`
-      : `\\\\.\\pipe\\ClashMomo\\mihomo-user-${sessionId}-${processId}`
-  }
-
   const uid = process.getuid?.() || 'unknown'
   const processId = process.pid
   return `/tmp/clash-momo-${uid}-${processId}.sock`
@@ -535,10 +574,6 @@ function buildCoreEnv(safePath?: string, ageSecretKey?: string): NodeJS.ProcessE
 // 准备核心配置
 async function prepareCore(detached: boolean, skipStop = false): Promise<CoreConfig> {
   await ensureRuntimeFiles()
-  if (process.platform === 'darwin') {
-    await validateMacCore()
-    await connectMacService()
-  }
 
   const [appConfig, mihomoConfig] = await Promise.all([getAppConfig(), getControledMihomoConfig()])
 
@@ -585,15 +620,9 @@ async function prepareCore(detached: boolean, skipStop = false): Promise<CoreCon
   const ipcPath = getMihomoIpcPath()
   managerLogger.info(`Using IPC path: ${ipcPath}`)
 
-  if (process.platform === 'win32') {
-    await validateWindowsPipeAccess(ipcPath)
-  }
-
   const startupMode: CoreStartupMode = coreStartupMode === 'post-up' ? 'post-up' : 'log'
   const startupHook =
-    !isMacServiceActive() && !detached && startupMode === 'post-up'
-      ? await createCoreStartupHook()
-      : undefined
+    !detached && startupMode === 'post-up' ? await createCoreStartupHook() : undefined
 
   return {
     corePath: mihomoCorePath(core),
@@ -641,12 +670,7 @@ function spawnCoreProcess(config: CoreConfig): ChildProcess {
     env: buildCoreEnv(safePath, ageSecretKey)
   })
 
-  if (process.platform === 'win32' && proc.pid) {
-    os.setPriority(
-      proc.pid,
-      os.constants.priority[cpuPriority as keyof typeof os.constants.priority]
-    )
-  }
+  void cpuPriority
 
   if (!detached) {
     const stdout = createCoreLogWritableStream(coreLogPath)
@@ -676,6 +700,80 @@ export async function completeCoreStartup(logLevel: LogLevel): Promise<void> {
   await gistSync
 }
 
+export function createTunErrorHandler(
+  isActive: () => boolean = () => coreOperationPhase !== 'shutting-down'
+): { handle: (line: string) => Promise<void>; dispose: () => void } {
+  let timer: NodeJS.Timeout | null = null
+  let retriedAt = -Infinity
+  let lastReportedAt = -Infinity
+
+  const dispose = (): void => {
+    if (timer) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+
+  const disableAndNotify = async (line: string): Promise<void> => {
+    if (Date.now() - lastReportedAt <= tunFailureReportInterval) return
+    lastReportedAt = Date.now()
+    await patchControledMihomoConfig({ tun: { enable: false } }).catch((error) => {
+      managerLogger.warn('Failed to disable TUN after listening error', error)
+    })
+    mainWindow?.webContents.send('controledMihomoConfigUpdated')
+    ipcMain.emit('updateTrayMenu')
+    // 不能用 showErrorBox/showMessageBoxSync：模态框会卡住主进程，内核 stdout 写满后会一起卡死
+    dialog
+      .showMessageBox({
+        type: 'error',
+        title: i18next.t('tun.error.tunStartFailed'),
+        message: i18next.t('tun.error.tunStartFailed'),
+        detail: line.trim()
+      })
+      .catch(() => {})
+  }
+
+  const scheduleRecovery = (offlineChecks = 0): void => {
+    timer = setTimeout(async () => {
+      timer = null
+      if (!isActive()) return
+      if (!net.isOnline()) {
+        if (offlineChecks < tunOfflineMaxChecks) scheduleRecovery(offlineChecks + 1)
+        return
+      }
+      try {
+        const { tun } = await getControledMihomoConfig()
+        if (!tun?.enable || !isActive() || !net.isOnline()) return
+        retriedAt = Date.now()
+        await mihomoHotReloadConfig()
+      } catch (error) {
+        managerLogger.warn('Failed to recover TUN after listening error', error)
+      }
+    }, tunRecoveryDelay)
+  }
+
+  const handle = async (line: string): Promise<void> => {
+    if (!isActive()) return
+    managerLogger.error('TUN listening error detected:', line.trim())
+    if (/operation not permitted|access is denied/i.test(line)) {
+      dispose()
+      retriedAt = -Infinity
+      await disableAndNotify(line)
+      return
+    }
+    if (timer || Date.now() - lastReportedAt <= tunFailureReportInterval) return
+    if (Date.now() - retriedAt <= tunFailureReportInterval && net.isOnline()) {
+      retriedAt = -Infinity
+      await disableAndNotify(line)
+      return
+    }
+    retriedAt = -Infinity
+    scheduleRecovery()
+  }
+
+  return { handle, dispose }
+}
+
 // 设置核心进程事件监听
 function setupCoreListeners(
   proc: ChildProcess,
@@ -686,30 +784,38 @@ function setupCoreListeners(
 ): void {
   const { logLevel, startupMode } = config
   let startupSettled = false
-  const startupTimer =
-    startupMode === 'log'
-      ? setTimeout(() => {
-          rejectStartup(new Error(`Timed out waiting for core API readiness: ${coreHookTimeout}ms`))
-        }, coreHookTimeout)
-      : undefined
+  let listenersDetached = false
+  let apiReadySeen = false
+  let providerReadySettled = false
+  let controllerErrorSeen = false
+  let stdoutLineBuffer = ''
+  let resolveProviderReady: (ready: boolean) => void = () => {}
+  const providerReady = new Promise<boolean>((resolvePromise) => {
+    resolveProviderReady = resolvePromise
+  })
 
-  const resolveStartup = (value: Promise<void>[]): void => {
-    if (startupSettled) return
-    startupSettled = true
-    if (startupTimer) clearTimeout(startupTimer)
-    resolve(value)
+  const settleProviderReady = (ready: boolean): void => {
+    if (providerReadySettled) return
+    providerReadySettled = true
+    resolveProviderReady(ready)
   }
 
-  const rejectStartup = (reason: unknown): void => {
-    if (startupSettled) return
-    startupSettled = true
-    if (startupTimer) clearTimeout(startupTimer)
-    if (child === proc) {
-      child = null
-      proc.kill('SIGTERM')
-      stopCoreProcessWatchdog(proc.pid)
+  activeTunErrorDispose?.()
+  const tunErrorHandler = createTunErrorHandler(
+    () => child === proc && coreOperationPhase !== 'shutting-down'
+  )
+  activeTunErrorDispose = tunErrorHandler.dispose
+
+  const finalizeCoreStartup = async (): Promise<void> => {
+    const ready = await providerReady
+    if (!ready || listenersDetached || child !== proc || coreOperationPhase === 'shutting-down') {
+      return
     }
-    reject(reason)
+    try {
+      await completeCoreStartup(logLevel)
+    } catch (error) {
+      managerLogger.warn('Failed to complete core startup', error)
+    }
   }
 
   const startMihomoApiStreams = async (): Promise<void> => {
@@ -721,14 +827,151 @@ function setupCoreListeners(
       startMihomoLogs(),
       startMihomoMemory()
     ])
+    void startProxyProviderWatcher()
   }
+
+  const resolveStartup = (value: Promise<void>[]): void => {
+    if (startupSettled) return
+    startupSettled = true
+    if (startupTimer) clearTimeout(startupTimer)
+    hookWaiter?.dispose()
+    resolve(value)
+  }
+
+  const rejectStartup = (reason: unknown): void => {
+    if (startupSettled) return
+    startupSettled = true
+    if (startupTimer) clearTimeout(startupTimer)
+    detachStdoutListeners()
+    hookWaiter?.dispose()
+    if (child === proc) {
+      child = null
+      proc.kill('SIGTERM')
+      stopCoreProcessWatchdog(proc.pid)
+    }
+    reject(reason)
+  }
+
+  const startupTimer =
+    startupMode === 'log'
+      ? setTimeout(() => {
+          rejectStartup(new Error(`Timed out waiting for core API readiness: ${coreHookTimeout}ms`))
+        }, coreHookTimeout)
+      : undefined
+
+  const handleTunPermissionError = async (): Promise<void> => {
+    tunErrorHandler.dispose()
+    await patchControledMihomoConfig({ tun: { enable: false } }).catch((error) => {
+      managerLogger.warn('Failed to disable TUN after permission error', error)
+    })
+    mainWindow?.webContents.send('controledMihomoConfigUpdated')
+    ipcMain.emit('updateTrayMenu')
+    rejectStartup(i18next.t('tun.error.tunPermissionDenied'))
+  }
+
+  const handleTunListeningError = async (line: string): Promise<void> => {
+    await tunErrorHandler.handle(line)
+  }
+
+  const handleControllerError = async (line: string): Promise<void> => {
+    managerLogger.error('External controller listen error detected:', line)
+    rejectStartup(i18next.t('mihomo.error.externalControllerListenError'))
+  }
+
+  const startApiReady = async (): Promise<void> => {
+    await startMihomoApiStreams()
+    if (listenersDetached || startupSettled) return
+    resolveStartup([finalizeCoreStartup()])
+  }
+
+  const handleStdoutLine = (line: string): void => {
+    if (
+      !providerReadySettled &&
+      line.toLowerCase().includes('start initial compatible provider default')
+    ) {
+      settleProviderReady(true)
+    }
+
+    // TUN 权限错误
+    if (line.includes('configure tun interface: operation not permitted')) {
+      void handleTunPermissionError().catch((error) => {
+        managerLogger.warn('Failed to handle TUN permission error', error)
+      })
+      return
+    }
+
+    // 其它虚拟网卡创建失败：内核打印 "Start TUN listening error" 并在 ReCreateTun 的 defer 里
+    // 暂时关闭自身 TUN；权限错误或持续冲突关闭开关并提示，瞬态错误则延迟热重载恢复。
+    if (line.includes('Start TUN listening error')) {
+      void handleTunListeningError(line).catch((error) => {
+        managerLogger.warn('Failed to handle TUN listening error', error)
+      })
+      return
+    }
+
+    // 控制器监听错误
+    const isControllerError = line.includes('External controller unix listen error')
+
+    if (isControllerError) {
+      if (controllerErrorSeen) return
+      controllerErrorSeen = true
+      void handleControllerError(line).catch((error) => {
+        managerLogger.warn('Failed to handle external controller listen error', error)
+      })
+      return
+    }
+
+    if (startupMode !== 'log' || apiReadySeen) return
+
+    // API 就绪
+    const isApiReady = line.includes('RESTful API unix listening at')
+
+    if (!isApiReady) return
+    apiReadySeen = true
+    void startApiReady().catch(rejectStartup)
+  }
+
+  const onStdoutData = (chunk: Buffer | string): void => {
+    if (listenersDetached) return
+    stdoutLineBuffer = consumeLineChunks(
+      stdoutLineBuffer,
+      chunk,
+      coreOutputLineLimit,
+      handleStdoutLine
+    )
+  }
+
+  const detachStdoutListeners = (): void => {
+    if (listenersDetached) return
+    listenersDetached = true
+    settleProviderReady(false)
+    proc.stdout?.off('data', onStdoutData)
+    if (activeCoreListenersDispose === detachStdoutListeners) {
+      activeCoreListenersDispose = null
+    }
+  }
+
+  activeCoreListenersDispose = detachStdoutListeners
 
   proc.once('error', (error) => {
     managerLogger.error('Core process error', error)
     rejectStartup(new Error(`Failed to start core process: ${error.message}`))
   })
 
+  proc.stdout?.on('data', onStdoutData)
+
   proc.on('close', async (code, signal) => {
+    if (!listenersDetached && stdoutLineBuffer) {
+      const residual = stdoutLineBuffer
+      stdoutLineBuffer = ''
+      handleStdoutLine(residual)
+    }
+    stdoutLineBuffer = ''
+    detachStdoutListeners()
+    tunErrorHandler.dispose()
+    if (activeTunErrorDispose === tunErrorHandler.dispose) {
+      activeTunErrorDispose = null
+    }
     managerLogger.info(`Core closed, code: ${code}, signal: ${signal}`)
     stopCoreProcessWatchdog(proc.pid)
 
@@ -762,105 +1005,6 @@ function setupCoreListeners(
     }
   })
 
-  let lastTunFailureAt = 0
-
-  proc.stdout?.on('data', async (data) => {
-    const str = data.toString()
-
-    // TUN 权限错误
-    if (str.includes('configure tun interface: operation not permitted')) {
-      lastTunFailureAt = Date.now()
-      patchControledMihomoConfig({ tun: { enable: false } })
-      mainWindow?.webContents.send('controledMihomoConfigUpdated')
-      ipcMain.emit('updateTrayMenu')
-      rejectStartup(i18next.t('tun.error.tunPermissionDenied'))
-      return
-    }
-
-    // 其它虚拟网卡创建失败：内核只打印 "Start TUN listening error" 并在 ReCreateTun 的 defer 里
-    // 把 tun.enable 置回 false，自身继续运行，界面却仍显示虚拟网卡已开启，
-    // 用户只能看到"开了没效果"。把内核原始错误反馈出来，并同步关掉开关。
-    const tunListenErrorLine = str
-      .split('\n')
-      .find((line: string) => line.includes('Start TUN listening error'))
-    if (tunListenErrorLine && Date.now() - lastTunFailureAt > tunFailureReportInterval) {
-      lastTunFailureAt = Date.now()
-      managerLogger.error('TUN listening error detected:', tunListenErrorLine.trim())
-      try {
-        await patchControledMihomoConfig({ tun: { enable: false } })
-      } catch (error) {
-        managerLogger.warn('Failed to disable TUN after listening error', error)
-      }
-      mainWindow?.webContents.send('controledMihomoConfigUpdated')
-      ipcMain.emit('updateTrayMenu')
-      // 不能用 showErrorBox/showMessageBoxSync：模态框会卡住主进程，内核 stdout 写满后会一起卡死
-      dialog
-        .showMessageBox({
-          type: 'error',
-          title: i18next.t('tun.error.tunStartFailed'),
-          message: i18next.t('tun.error.tunStartFailed'),
-          detail: tunListenErrorLine.trim()
-        })
-        .catch(() => {})
-      return
-    }
-
-    // 控制器监听错误
-    const isControllerError =
-      (process.platform !== 'win32' && str.includes('External controller unix listen error')) ||
-      (process.platform === 'win32' && str.includes('External controller pipe listen error'))
-
-    if (isControllerError) {
-      managerLogger.error('External controller listen error detected:', str)
-
-      if (process.platform === 'win32') {
-        managerLogger.info('Attempting Windows pipe cleanup and retry...')
-        try {
-          await cleanupWindowsNamedPipes(true)
-          await new Promise((r) => setTimeout(r, 2000))
-        } catch (cleanupError) {
-          managerLogger.error('Pipe cleanup failed:', cleanupError)
-        }
-      }
-
-      rejectStartup(i18next.t('mihomo.error.externalControllerListenError'))
-      return
-    }
-
-    if (startupMode === 'post-up') {
-      return
-    }
-
-    // API 就绪
-    const isApiReady =
-      (process.platform !== 'win32' && str.includes('RESTful API unix listening at')) ||
-      (process.platform === 'win32' && str.includes('RESTful API pipe listening at'))
-
-    if (isApiReady) {
-      resolveStartup([
-        new Promise((innerResolve) => {
-          proc.stdout?.on('data', async (innerData) => {
-            if (
-              innerData
-                .toString()
-                .toLowerCase()
-                .includes('start initial compatible provider default')
-            ) {
-              completeCoreStartup(logLevel)
-                .then(() => innerResolve())
-                .catch((error) => {
-                  managerLogger.warn('Failed to complete core startup', error)
-                  innerResolve()
-                })
-            }
-          })
-        })
-      ])
-
-      await startMihomoApiStreams()
-    }
-  })
-
   if (startupMode === 'post-up') {
     if (!hookWaiter) {
       rejectStartup(new Error('Core post-up startup mode requires a startup hook'))
@@ -871,7 +1015,12 @@ function setupCoreListeners(
       .then(async () => {
         managerLogger.info('Core post-up hook triggered')
         await startMihomoApiStreams()
-        resolveStartup([completeCoreStartup(logLevel)])
+        if (listenersDetached || startupSettled) return
+        resolveStartup([
+          completeCoreStartup(logLevel).catch((error) => {
+            managerLogger.warn('Failed to complete core startup', error)
+          })
+        ])
       })
       .catch(rejectStartup)
   }
@@ -889,45 +1038,6 @@ async function startCoreInternal(detached = false, skipStop = false): Promise<Co
   directCoreLogLineBuffer = ''
   const config = await prepareCore(detached, skipStop)
   ensureNotShuttingDown()
-  if (isMacServiceActive()) {
-    const status = await macServiceStatus()
-    if (!status.workDir) throw new Error('macOS service did not provide a protected work directory')
-    const snapshot = await createMacCoreSnapshot(
-      mihomoWorkDir(),
-      path.join(config.workDir, 'config.yaml'),
-      status.workDir,
-      config.ageSecretKey,
-      status.dataMigrated
-    )
-    await macServiceRequest('/v1/core/start', snapshot, 60000)
-    const { rememberMacResources } = await import('./macos-resources')
-    rememberMacResources(snapshot)
-    managedCoreRunning = true
-    expectMacServiceCore(true)
-    await getAxios(true)
-    const readiness = (async (): Promise<Promise<void>[]> => {
-      await waitForCoreReady()
-      await startMacExternalController(config.workDir)
-      await Promise.all([
-        startMihomoTraffic(),
-        startMihomoConnections(),
-        startMihomoLogs(),
-        startMihomoMemory()
-      ])
-      await syncControlDnsAfterApply(config.dnsGuard)
-      await restoreMacServiceNetwork()
-      try {
-        await uploadRuntimeConfigIfChanged()
-      } catch (error) {
-        managerLogger.warn('Failed to sync runtime config to Gist', error)
-      }
-      mainWindow?.webContents.send('groupsUpdated')
-      mainWindow?.webContents.send('rulesUpdated')
-      // The main startup flow attaches profile-updater initialization to the first completion.
-      return [Promise.resolve()]
-    })()
-    return { readiness }
-  }
   const hookWaiter = config.startupHook ? createCoreHookWaiter(config.startupHook) : undefined
   const proc = spawnCoreProcess(config)
   hookWaiter?.attachProcess(proc)
@@ -939,7 +1049,7 @@ async function startCoreInternal(detached = false, skipStop = false): Promise<Co
       `Core process detached successfully on ${process.platform}, PID: ${proc.pid}`
     )
     proc.unref()
-    return { readiness: Promise.resolve([new Promise(() => {})]) }
+    return { readiness: Promise.resolve([]) }
   }
 
   const readiness = new Promise<Promise<void>[]>((resolve, reject) => {
@@ -994,19 +1104,6 @@ export function startCoreForStartup(): Promise<Promise<void>[]> {
 }
 
 async function stopCoreInternal(force = false, cancelStartup = true): Promise<void> {
-  await stopMacExternalController()
-  if (isMacServiceActive()) {
-    await stopMacServiceCore()
-    managedCoreRunning = false
-  }
-  if (!force && process.platform === 'darwin') {
-    try {
-      await recoverDNS()
-    } catch (error) {
-      managerLogger.error('recover dns failed', error)
-    }
-  }
-
   const stoppedChild = stopCoreProcessAndStreams(cancelStartup)
 
   try {
@@ -1016,8 +1113,7 @@ async function stopCoreInternal(force = false, cancelStartup = true): Promise<vo
       `Core PID ${stoppedChild?.pid ?? 'unknown'} refused to exit within ${coreShutdownTimeout}ms`,
       error
     )
-    // Migration must never start a second writer while the ordinary macOS core is alive.
-    if (process.platform === 'darwin') throw error
+    if (!force) throw error
   }
 
   await cleanupStoppedCoreResources()
@@ -1044,10 +1140,16 @@ function stopCoreProcessAndStreams(
 
   if (!keepWatchdog) stopCoreProcessWatchdog()
 
+  activeTunErrorDispose?.()
+  activeTunErrorDispose = null
+  activeCoreListenersDispose?.()
+  activeCoreListenersDispose = null
+
   stopMihomoTraffic()
   stopMihomoConnections()
   stopMihomoLogs()
   stopMihomoMemory()
+  stopProxyProviderWatcher()
 
   return stoppedChild
 }
@@ -1077,14 +1179,8 @@ export async function stopCore(force = false): Promise<void> {
 export async function stopCoreForExit(): Promise<void> {
   coreOperationPhase = 'shutting-down'
   cancelAutomaticRestart()
-  await stopMacExternalController()
-  if (isMacServiceActive()) {
-    await stopMacServiceCore(true)
-    managedCoreRunning = false
-  }
   const stoppedChild = stopCoreProcessAndStreams(true, true)
   await Promise.allSettled([
-    recoverDNS({ force: true, timeout: 750 }),
     cleanupStoppedCoreResources(),
     // 确认退出后才撤 watchdog；确认失败时留着它，让它在主进程退出时补 kill -9。
     ensureCoreProcessExited(stoppedChild).then(() => stopCoreProcessWatchdog(stoppedChild?.pid))
@@ -1092,9 +1188,6 @@ export async function stopCoreForExit(): Promise<void> {
 }
 
 setStopCoreBeforeAdminRestart(stopCore)
-setMacServiceTransition(async () => {
-  await restartCore()
-})
 
 async function ensureCoreProcessExited(proc: ChildProcess | null): Promise<void> {
   if (!proc) return
@@ -1123,16 +1216,57 @@ async function restartCoreOnce(forceStop: boolean): Promise<void> {
   await startAttempt.readiness
 }
 
+function createQueuedRestart(forceStop = false): QueuedRestart {
+  let resolve: () => void = () => {}
+  let reject: (reason?: unknown) => void = () => {}
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { forceStop, promise, resolve, reject }
+}
+
+// 当前一步结束后接力：有排队项就无缝启动下一次重启，否则清理状态
+function advanceRestartQueue(finished: Promise<void>): void {
+  if (pendingRestart !== finished) return
+
+  const next = queuedRestart
+  if (!next) {
+    isRestarting = false
+    pendingRestart = null
+    return
+  }
+
+  queuedRestart = null
+  // 两次重启之间保持 isRestarting，避免间隙里的 close 事件误触自动重启
+  runTrackedRestart(async () => {
+    ensureCoreOperationAllowed()
+    await restartCoreOnce(next.forceStop)
+  }, next)
+}
+
+function runTrackedRestart(
+  operation: () => Promise<void>,
+  deferred: QueuedRestart = createQueuedRestart()
+): Promise<void> {
+  isRestarting = true
+  pendingRestart = deferred.promise
+  operation().then(
+    () => {
+      advanceRestartQueue(deferred.promise)
+      deferred.resolve()
+    },
+    (error) => {
+      advanceRestartQueue(deferred.promise)
+      deferred.reject(error)
+    }
+  )
+  return deferred.promise
+}
+
 function trackCoreRestart(operation: () => Promise<void>): Promise<void> {
   if (pendingRestart) return pendingRestart
-
-  isRestarting = true
-  const restart = operation().finally(() => {
-    isRestarting = false
-    if (pendingRestart === restart) pendingRestart = null
-  })
-  pendingRestart = restart
-  return restart
+  return runTrackedRestart(operation)
 }
 
 async function restartCoreAfterUnexpectedExit(): Promise<void> {
@@ -1158,40 +1292,14 @@ async function restartCoreAfterUnexpectedExit(): Promise<void> {
 
 export function restartCore(forceStop = false): Promise<void> {
   ensureCoreOperationAllowed()
-  return trackCoreRestart(() => restartCoreOnce(forceStop))
-}
-
-// 系统挂起会带走 TUN 网卡上的路由和 DNS 劫持规则：唤醒后内核进程还在、HTTP 代理端口
-// 也还在，但 TUN 的 DNS 劫持已经不响应（#1231 报告者用 dig 复现过），于是浏览器拿到真实
-// 解析结果，表现为「挂久了就没网」（#159）。用户的手动解法是去 DNS 设置里存一次，
-// 那条路径走的就是 mihomoHotReloadConfig ——内核侧 executor.ApplyConfig 会重跑
-// updateDNS / updateTun / updateIPTables 并 resolver.ResetConnection()，规则随之重建。
-// 这里在 resume 后自动做同一件事，省去用户手动开关。
-async function reloadCoreAfterResume(): Promise<void> {
-  if (!hasCoreProcess()) return
-  const { tun } = await getControledMihomoConfig()
-  if (!tun?.enable) return
-
-  await mihomoHotReloadConfig()
-  managerLogger.info('Reloaded core config after system resume')
-}
-
-export function handleSystemResume(): void {
-  if (resumeReloadTimer) clearTimeout(resumeReloadTimer)
-  // 唤醒瞬间物理网卡通常还没重新连上，auto-detect-interface 会认到错误的出口，
-  // 等一小会儿再重载。
-  resumeReloadTimer = setTimeout(() => {
-    resumeReloadTimer = null
-    reloadCoreAfterResume().catch((error) => {
-      managerLogger.warn('Failed to reload core config after system resume', error)
-    })
-  }, resumeReloadDelay)
-}
-
-export function cancelSystemResumeReload(): void {
-  if (!resumeReloadTimer) return
-  clearTimeout(resumeReloadTimer)
-  resumeReloadTimer = null
+  if (!pendingRestart) return runTrackedRestart(() => restartCoreOnce(forceStop))
+  // 重启已在进行：并入排队项，等当前一步完成后按最新配置再重启一次
+  if (queuedRestart) {
+    queuedRestart.forceStop ||= forceStop
+    return queuedRestart.promise
+  }
+  queuedRestart = createQueuedRestart(forceStop)
+  return queuedRestart.promise
 }
 
 // Legacy IPC name retained for shortcuts and settings; the same core remains attached.
@@ -1210,12 +1318,7 @@ async function checkProfile(
     diffWorkDir ? mihomoWorkConfigPath(current) : mihomoWorkConfigPath('work'),
     core,
     ageSecretKey,
-    isMacServiceActive()
-      ? {
-          workDir: diffWorkDir ? mihomoProfileWorkDir(current) : mihomoWorkDir(),
-          allowUserResources: true
-        }
-      : {}
+    {}
   )
 }
 
@@ -1238,13 +1341,11 @@ export async function checkProfileConfig(
   await syncSmartModelToTestDir()
   const env = buildCoreEnv(mihomoWorkDir(), ageSecretKey)
   if (opts.allowUserResources && process.getuid?.() !== 0) {
-    // This validator runs as the ordinary user. Grant only referenced resource
-    // directories; the privileged core still receives materialized snapshots.
     const profile = parse(await readFile(configPath, 'utf8'))
     env.SAFE_PATHS = [
       ...new Set([
         ...(env.SAFE_PATHS?.split(path.delimiter).filter(Boolean) || []),
-        ...referencedUserResourceDirectories(profile, opts.workDir || path.dirname(configPath))
+        ...referencedResourceDirectories(profile, opts.workDir || path.dirname(configPath))
       ])
     ].join(path.delimiter)
   }

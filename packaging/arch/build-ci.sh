@@ -9,7 +9,7 @@ cp "$root"/packaging/arch/{PKGBUILD,clash-momo,clash-momo.desktop} /tmp/recipe/
 cd /tmp/recipe
 sed -i "s/@COMMIT@/$commit/" PKGBUILD
 sed -i "s/@LAUNCHER_SHA@/$(sha256sum clash-momo | cut -d' ' -f1)/;s/@DESKTOP_SHA@/$(sha256sum clash-momo.desktop | cut -d' ' -f1)/" PKGBUILD
-core_tag=$(node -p 'require(process.argv[1]).coreTag' "$root/packaging/macos/release.json")
+core_tag=$(node -p 'require(process.argv[1]).coreTag' "$root/packaging/arch/release.json")
 [[ "$core_tag" =~ ^mihomomo-v[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]
 core_version=${core_tag#mihomomo-v}
 core_url="https://github.com/fansion314/momo/releases/download/$core_tag/mihomomo-$core_version-x86_64.pkg.tar.zst"

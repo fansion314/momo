@@ -14,10 +14,12 @@ const { hooks, ipc, reportError, changeCurrentProfile } = vi.hoisted(() => ({
     mounted: false
   },
   ipc: {
+    getAppConfig: vi.fn<() => Promise<{ yamlMaxAliasCount?: number }>>(),
     getProfileStr: vi.fn<(id: string) => Promise<string>>(),
     getRuleStr: vi.fn<(id: string) => Promise<string>>(),
     setRuleStr: vi.fn<(id: string, content: string) => Promise<void>>(),
     getProfileConfig: vi.fn<() => Promise<{ current: string }>>(),
+    exportLocalConfig: vi.fn(),
     mihomoHotReloadConfig: vi.fn<() => Promise<void>>()
   },
   reportError: vi.fn(),
@@ -136,9 +138,15 @@ beforeEach(() => {
   hooks.state = []
   hooks.effects = []
   hooks.mounted = false
+  ipc.getAppConfig.mockResolvedValue({ yamlMaxAliasCount: 100 })
   ipc.getProfileStr.mockResolvedValue('rules: ["DOMAIN,base.test,DIRECT", "MATCH,DIRECT"]\n')
   ipc.getRuleStr.mockResolvedValue(stringify(legacyOverrides))
   ipc.getProfileConfig.mockResolvedValue({ current: id })
+  ipc.exportLocalConfig.mockResolvedValue({
+    yaml: '',
+    errors: [],
+    references: { outbounds: [], proxyProviders: [], ruleProviders: [] }
+  })
 })
 
 describe('subscription rule editor entry', () => {
@@ -194,6 +202,46 @@ describe('subscription rule editor entry', () => {
       .map((element) => element.key)
     expect(actions).toContain('edit-info')
     expect(actions).not.toContain('edit-rules')
+  })
+})
+
+describe('local profile menu actions', () => {
+  const inactiveId = 'inactive-local-profile'
+
+  function renderLocalProfile(): ReactNode {
+    return render(() =>
+      ProfileItem({
+        info: { id: inactiveId, type: 'local', name: 'Inactive local' },
+        isCurrent: false,
+        addProfileItem: vi.fn(),
+        removeProfileItem: vi.fn(),
+        mutateProfileConfig: vi.fn()
+      })
+    )
+  }
+
+  function localMenu(tree: ReactNode): ReactElement<{ onAction: (key: string) => Promise<void> }> {
+    const card = requireElement<{ actions: ReactNode }>(tree, ProfileCardContent)
+    return requireElement(card.props.actions, 'DropdownMenu')
+  }
+
+  it('opens local nodes for a non-current profile without switching profiles', async () => {
+    const menu = localMenu(renderLocalProfile())
+    await menu.props.onAction('local-nodes')
+
+    const nodes = requireElement<{ profileId?: string }>(renderLocalProfile(), 'LocalNodes')
+    expect(nodes.props.profileId).toBe(inactiveId)
+    expect(changeCurrentProfile).not.toHaveBeenCalled()
+    expect(ipc.getProfileConfig).not.toHaveBeenCalled()
+  })
+
+  it('exports a non-current local profile by id without switching profiles', async () => {
+    const menu = localMenu(renderLocalProfile())
+    await menu.props.onAction('local-export')
+
+    expect(ipc.exportLocalConfig).toHaveBeenCalledWith(inactiveId)
+    expect(changeCurrentProfile).not.toHaveBeenCalled()
+    expect(ipc.getProfileConfig).not.toHaveBeenCalled()
   })
 })
 
@@ -299,4 +347,55 @@ describe('subscription rule overrides', () => {
     expect(ipc.mihomoHotReloadConfig).not.toHaveBeenCalled()
     expect(close).not.toHaveBeenCalled()
   })
+
+  it.each([100, -1])(
+    'loads aliased subscriptions and rule overrides when yamlMaxAliasCount is %i',
+    async (yamlMaxAliasCount) => {
+      const aliasedProfile = [
+        'base: &base',
+        '  type: http',
+        '  server: 127.0.0.1',
+        '  port: 8080',
+        'proxies:',
+        ...Array.from({ length: 30 }, (_, i) => `  - <<: *base\n    name: p${i}`),
+        'proxy-groups:',
+        '  - name: Proxy',
+        '    type: select',
+        '    proxies:',
+        '      - p0',
+        'rules:',
+        '  - DOMAIN,base.test,Proxy',
+        '  - MATCH,DIRECT',
+        ''
+      ].join('\n')
+      const aliasedRules = [
+        'rule-base: &ruleBase DOMAIN,pre.test,Proxy',
+        'prepend:',
+        ...Array.from({ length: 30 }, () => '  - *ruleBase'),
+        ''
+      ].join('\n')
+
+      ipc.getAppConfig.mockResolvedValue({ yamlMaxAliasCount })
+      ipc.getProfileStr.mockResolvedValue(aliasedProfile)
+      ipc.getRuleStr.mockResolvedValue(aliasedRules)
+
+      const tree = await loadEditor()
+      const list = requireElement<{ data: { original: string }[] }>(tree, 'Virtuoso')
+      const proxies = elements(tree)
+        .filter((element) => element.type === 'AutocompleteItem')
+        .map((element) => element.props.children)
+
+      expect(reportError).not.toHaveBeenCalled()
+      expect(button(tree, 'common.save').isDisabled).toBe(false)
+      expect(proxies).toContain('Proxy')
+      expect(proxies).toContain('p0')
+      expect(proxies).toContain('p29')
+      expect(list.props.data).toHaveLength(32)
+      expect(list.props.data[0]?.original).toBe('DOMAIN,pre.test,Proxy')
+      expect(list.props.data.slice(-2).map((rule) => rule.original)).toEqual([
+        'DOMAIN,base.test,Proxy',
+        'MATCH,DIRECT'
+      ])
+    }
+  )
 })

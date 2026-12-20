@@ -1,8 +1,10 @@
+import { existsSync } from 'fs'
 import path from 'path'
 import { isDeepStrictEqual } from 'node:util'
-import { app, dialog } from 'electron'
+import { app, BrowserWindow, dialog } from 'electron'
 import { parse, stringify } from '../utils/yaml'
 import { atomicWriteFile } from '../utils/safeFile'
+import { profilePath } from '../utils/dirs'
 import {
   isLocalProfile,
   LOCAL_BUILTIN_OUTBOUNDS,
@@ -25,7 +27,12 @@ import {
 } from './store'
 import { compileLocalConfig } from './compiler'
 import { normalizeLocalProviderOptions } from './providers'
-import { replaceLocalSource, resolveLocalDraft, setLocalSourceGroups } from './subscriptions'
+import {
+  canUseHttpProvider,
+  replaceLocalSource,
+  resolveLocalDraft,
+  setLocalSourceGroups
+} from './subscriptions'
 import {
   addLocalNodes,
   readLocalNodes,
@@ -50,17 +57,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+async function withTargetLocalProfile<T>(
+  id: string | undefined,
+  run: () => Promise<T>
+): Promise<T> {
+  if (id === undefined) return run()
+  const { getProfileItem } = await import('../config/profile')
+  if (!isLocalProfile(await getProfileItem(id))) throw new Error('找不到本地配置')
+  return withLocalProfileScope(id, run)
+}
+
 export async function previewLocalConfig(id?: string): Promise<LocalPreview> {
   return compileLocalConfig(await resolveLocalDraft(await getLocalConfig(id)))
 }
 export async function getLocalConfig(id?: string): Promise<LocalDraft> {
-  if (id === undefined) return getLocalState()
-  const { getProfileItem } = await import('../config/profile')
-  if (!isLocalProfile(await getProfileItem(id))) throw new Error('找不到本地配置')
-  return withLocalProfileScope(id, getLocalState)
+  return withTargetLocalProfile(id, getLocalState)
 }
-export async function exportLocalConfig(): Promise<LocalPreview & { path?: string }> {
-  const preview = await previewLocalConfig()
+export async function exportLocalConfig(id?: string): Promise<LocalPreview & { path?: string }> {
+  const preview = await previewLocalConfig(id)
   if (preview.errors.length) return preview
   const { canceled, filePath } = await dialog.showSaveDialog({
     title: '导出配置',
@@ -118,16 +132,15 @@ export async function saveLocalProvider(
   kind: 'proxy-providers' | 'rule-providers',
   name: string | undefined,
   nextName: string,
-  value: LocalObject,
+  value: LocalObject | null,
   expected?: LocalObject
 ): Promise<void> {
   if (kind === 'rule-providers') return saveLocalRuleProvider(name, nextName, value, expected)
   await withLocalConfigWrite(async () => {
     if (
-      kind !== 'proxy-providers' ||
-      typeof nextName !== 'string' ||
-      !nextName.trim() ||
-      !isRecord(value)
+      value === null
+        ? typeof name !== 'string' || !isRecord(expected)
+        : typeof nextName !== 'string' || !nextName.trim() || !isRecord(value)
     ) {
       throw new Error('代理集合参数无效')
     }
@@ -135,22 +148,63 @@ export async function saveLocalProvider(
     const providers = parse<Record<string, LocalObject>>(state.modules[kind])
     if (
       name !== undefined &&
-      (!Object.hasOwn(providers, name) || !isDeepStrictEqual(providers[name], expected))
+      (!isRecord(providers) ||
+        !Object.hasOwn(providers, name) ||
+        !isDeepStrictEqual(providers[name], expected))
     ) {
       throw new Error('代理集合已变更，请重新打开编辑')
     }
-    if (name !== nextName && Object.hasOwn(providers, nextName)) {
+    if (value !== null && name !== nextName && Object.hasOwn(providers, nextName)) {
       throw new Error(`代理集合名称重复：${nextName}`)
     }
-    const next = {
-      ...Object.fromEntries(Object.entries(providers).filter(([key]) => key !== name)),
-      [nextName]: value
-    }
-    const result = await commitLocalState(state, {
+    const entries = Object.entries(providers).filter(([key]) => key !== name)
+    const next =
+      value === null
+        ? Object.fromEntries(entries)
+        : { ...Object.fromEntries(entries), [nextName]: value }
+    let nextDraft: LocalDraft = {
       ...state,
       modules: { ...state.modules, [kind]: stringify(next) }
-    })
+    }
+    if (name !== undefined && value !== null && name !== nextName) {
+      const groups = readLocalGroups(nextDraft)
+      for (const group of groups) {
+        if (!Array.isArray(group.use)) continue
+        group.use = [...new Set(group.use.map((item) => (item === name ? nextName : item)))]
+      }
+      nextDraft = {
+        ...nextDraft,
+        modules: { ...nextDraft.modules, 'proxy-groups': stringify(groups) }
+      }
+    }
+    const result = await commitLocalState(state, nextDraft)
     if (result.errors.length) throw new Error(result.errors.join('\n'))
+    if (name !== undefined && (value === null || name !== nextName)) {
+      const localId = await activeLocalProfileId()
+      const { updateProfileConfig } = await import('../config/profile')
+      let changed = false
+      await updateProfileConfig((config) => {
+        for (const entry of config.items) {
+          if (
+            entry.nodeSource &&
+            typeof entry.nodeSource === 'object' &&
+            entry.nodeSource.localProfileId === localId &&
+            entry.nodeSource.mode !== 'extract' &&
+            entry.nodeSource.name === name
+          ) {
+            if (value === null) delete entry.nodeSource
+            else entry.nodeSource.name = nextName
+            changed = true
+          }
+        }
+        return config
+      })
+      if (changed) {
+        for (const window of BrowserWindow?.getAllWindows?.() ?? []) {
+          window.webContents.send('profileConfigUpdated')
+        }
+      }
+    }
   })
 }
 
@@ -274,52 +328,65 @@ export async function reorderLocalProxyGroups(names: string[]): Promise<void> {
   })
 }
 
-export async function getLocalNode(name?: string): Promise<LocalObject> {
-  const state = await getLocalState()
-  const node =
-    name === undefined
-      ? { name: '', type: 'ss' }
-      : readLocalNodes(state).find((item) => item.name === name)
-  if (!node) throw new Error(`找不到节点：${name}`)
-  return node
+export async function getLocalNode(name?: string, id?: string): Promise<LocalObject> {
+  return withTargetLocalProfile(id, async () => {
+    const state = await getLocalState()
+    const node =
+      name === undefined
+        ? { name: '', type: 'ss' }
+        : readLocalNodes(state).find((item) => item.name === name)
+    if (!node) throw new Error(`找不到节点：${name}`)
+    return node
+  })
 }
 
-export async function createLocalNodes(values: LocalObject[]): Promise<void> {
-  await withLocalConfigWrite(async () => {
-    if (!Array.isArray(values) || !values.length) throw new Error('节点参数不能为空')
-    const state = await getLocalState()
-    for (const value of values) {
-      if (!isRecord(value)) throw new Error('节点参数必须是对象')
-      await assertLocalNameAvailable(state, '节点', value)
-    }
-    const result = await commitLocalState(state, addLocalNodes(state, values))
-    if (result.errors.length) throw new Error(result.errors.join('\n'))
-  })
+export async function createLocalNodes(values: LocalObject[], id?: string): Promise<void> {
+  await withTargetLocalProfile(id, () =>
+    withLocalConfigWrite(async () => {
+      if (!Array.isArray(values) || !values.length) throw new Error('节点参数不能为空')
+      const state = await getLocalState()
+      for (const value of values) {
+        if (!isRecord(value)) throw new Error('节点参数必须是对象')
+        await assertLocalNameAvailable(state, '节点', value)
+      }
+      const result = await commitLocalState(state, addLocalNodes(state, values))
+      if (result.errors.length) throw new Error(result.errors.join('\n'))
+    })
+  )
 }
 
 export async function saveLocalNode(
   name: string,
   value: LocalObject,
-  expected: LocalObject
+  expected: LocalObject,
+  id?: string
 ): Promise<void> {
-  await withLocalConfigWrite(async () => {
-    if (typeof name !== 'string' || !isRecord(value) || !isRecord(expected)) {
-      throw new Error('节点参数必须是对象')
-    }
-    const state = await getLocalState()
-    await assertLocalNameAvailable(state, '节点', value, name)
-    const result = await commitLocalState(state, updateLocalNode(state, name, value, expected))
-    if (result.errors.length) throw new Error(result.errors.join('\n'))
-  })
+  await withTargetLocalProfile(id, () =>
+    withLocalConfigWrite(async () => {
+      if (typeof name !== 'string' || !isRecord(value) || !isRecord(expected)) {
+        throw new Error('节点参数必须是对象')
+      }
+      const state = await getLocalState()
+      await assertLocalNameAvailable(state, '节点', value, name)
+      const result = await commitLocalState(state, updateLocalNode(state, name, value, expected))
+      if (result.errors.length) throw new Error(result.errors.join('\n'))
+    })
+  )
 }
 
-export async function removeLocalNode(name: string, expected: LocalObject): Promise<void> {
-  await withLocalConfigWrite(async () => {
-    if (typeof name !== 'string' || !isRecord(expected)) throw new Error('节点参数无效')
-    const state = await getLocalState()
-    const result = await commitLocalState(state, removeLocalNodeFromDraft(state, name, expected))
-    if (result.errors.length) throw new Error(result.errors.join('\n'))
-  })
+export async function removeLocalNode(
+  name: string,
+  expected: LocalObject,
+  id?: string
+): Promise<void> {
+  await withTargetLocalProfile(id, () =>
+    withLocalConfigWrite(async () => {
+      if (typeof name !== 'string' || !isRecord(expected)) throw new Error('节点参数无效')
+      const state = await getLocalState()
+      const result = await commitLocalState(state, removeLocalNodeFromDraft(state, name, expected))
+      if (result.errors.length) throw new Error(result.errors.join('\n'))
+    })
+  )
 }
 
 export async function configureLocalSource(
@@ -352,13 +419,15 @@ export async function configureLocalSource(
         for (let suffix = 2; names.has(name); suffix++) name = `${base} (${suffix})`
       }
       if (name !== previous?.name && names.has(name)) throw new Error(`代理集合名称重复：${name}`)
+      const httpProvider = canUseHttpProvider(item)
+      const fallbackMode = httpProvider ? 'http' : 'inline'
       const mode = options
         ? options.mode === 'nodes'
           ? 'extract'
-          : item.type === 'remote'
-            ? 'http'
-            : 'inline'
-        : previous?.mode || (item.type === 'remote' ? 'http' : 'inline')
+          : fallbackMode
+        : previous?.mode === 'extract'
+          ? 'extract'
+          : fallbackMode
       const source: LocalSource = {
         ...previous,
         id: previous?.id || `profile-${profileId}`,
@@ -401,6 +470,67 @@ export async function configureLocalSource(
       })
     })
   )
+}
+
+export async function removeLocalSource(profileId: string): Promise<void> {
+  const { getProfileItem, updateProfileConfig } = await import('../config/profile')
+  const item = await getProfileItem(profileId)
+  if (!item?.nodeSource || typeof item.nodeSource !== 'object') return
+  const localId = item.nodeSource.localProfileId
+  let skipped = false
+  if (
+    typeof localId === 'string' &&
+    localId !== profileId &&
+    isLocalProfile(await getProfileItem(localId)) &&
+    existsSync(profilePath(localId))
+  ) {
+    await withLocalProfileScope(localId, () =>
+      withLocalConfigWrite(async () => {
+        const currentItem = await getProfileItem(profileId)
+        if (
+          !currentItem?.nodeSource ||
+          typeof currentItem.nodeSource !== 'object' ||
+          currentItem.nodeSource.localProfileId !== localId
+        ) {
+          skipped = true
+          return
+        }
+        const state = await getLocalState()
+        const previous = findProfileSource(state, currentItem)
+        if (!previous) return
+        const next = structuredClone(state)
+        next.sources = next.sources.filter((s) => s.profileId !== profileId && s.id !== previous.id)
+        if (previous.mode === 'extract') {
+          const removedNames = new Set(
+            previous.proxies.map((node) => `${previous.prefix}${node.name}`)
+          )
+          next.modules.proxies = stringify(
+            readLocalNodes(next).filter((node) => !removedNames.has(String(node.name)))
+          )
+        } else {
+          const providers = parse<Record<string, LocalObject>>(next.modules['proxy-providers'])
+          if (isRecord(providers)) {
+            delete providers[previous.name]
+            next.modules['proxy-providers'] = stringify(providers)
+          }
+        }
+        const result = await commitLocalState(state, next)
+        if (result.errors.length) throw new Error(result.errors.join('\n'))
+      })
+    )
+  }
+  if (skipped) return
+  await updateProfileConfig((config) => {
+    const saved = config.items.find(({ id }) => id === profileId)
+    if (
+      saved?.nodeSource &&
+      typeof saved.nodeSource === 'object' &&
+      saved.nodeSource.localProfileId === localId
+    ) {
+      delete saved.nodeSource
+    }
+    return config
+  })
 }
 
 export async function withLocalProfileRemoval<T>(

@@ -35,8 +35,10 @@ export function configureAppPaths(): void {
     'GPUCache',
     'DawnGraphiteCache',
     'DawnWebGPUCache',
+    'Network',
     'Cookies',
     'Cookies-journal',
+    'IndexedDB',
     'Local Storage',
     'Session Storage',
     'Sessions',
@@ -117,6 +119,10 @@ export function themesDir(): string {
 export function mihomoCoreDir(): string {
   if (process.platform === 'win32') return path.join(resourcesDir(), 'sidecar')
   return process.platform === 'darwin' ? '/opt/homebrew/opt/mihomomo/bin' : '/usr/bin'
+}
+
+export function specificCoreDir(): string {
+  return mihomoCoreDir()
 }
 
 // One paired core; Windows bundles it, while Unix uses the system package.

@@ -49,7 +49,7 @@ describe('system runtime config migration', () => {
       expect(config.enableSmartCore).toBe(true)
       expect(config.enableSmartOverride).toBe(false)
       expect(config.specificVersion).toBeUndefined()
-      expect(config.autoQuitWithoutCoreMode).toBe('tray')
+      expect(config.autoQuitWithoutCoreMode).toBe('core')
       expect(config.autoQuitWithoutCoreDelay).toBe(60)
       expect(config.zoomFactor).toBe(1)
       expect(config.trafficHistoryRetentionDays).toBe(30)

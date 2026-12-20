@@ -1,8 +1,8 @@
 {
   "repository": "https://github.com/mihomo-party-org/clash-party.git",
   "branch": "smart_core",
-  "commit": "b953756405f48bed509d4ba97e5ce353f9496bfa",
-  "version": "2.0.5",
-  "versionCommit": "74c3d65e67b615013d0ec0ab870b43964fa07673",
+  "commit": "bffdfbc069e99919979a1ec7bfac86b6af51809f",
+  "version": "2.0.6",
+  "versionCommit": "bffdfbc069e99919979a1ec7bfac86b6af51809f",
   "history": "snapshot baseline; subsequent updates are applied as patches"
 }

@@ -1,6 +1,4 @@
 import { TitleBarOverlayOptions } from 'electron'
-import type { WindowsUpdateState } from '../../../shared/windows-update'
-import type { MacServiceStatus } from '../../../shared/macos-service'
 import type { IPInfo, IPProvider } from '../../../shared/network-info'
 import type { MediaUnlockItem, MediaUnlockName } from '../../../shared/media-unlock'
 import type { MainWindowState } from '../../../shared/window'
@@ -26,10 +24,6 @@ async function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
 
 // IPC API 类型定义
 interface IpcApi {
-  macServiceStatus: () => Promise<MacServiceStatus>
-  macServiceLogs: () => Promise<string>
-  installMacService: () => Promise<void>
-  uninstallMacService: () => Promise<void>
   // Mihomo API
   mihomoVersion: () => Promise<IMihomoVersion>
   mihomoCloseConnection: (id: string) => Promise<void>
@@ -96,7 +90,7 @@ interface IpcApi {
   removeProfileItem: (id: string) => Promise<void>
   updateProfileItem: (
     item: IProfileItem,
-    localOptions?: import('../../../shared/local-config').LocalSubscriptionOptions
+    localOptions?: import('../../../shared/local-config').LocalSubscriptionOptions | null
   ) => Promise<void>
   changeCurrentProfile: (id: string) => Promise<void>
   addProfileUpdater: (item: IProfileItem) => Promise<void>
@@ -119,16 +113,24 @@ interface IpcApi {
   getRuleStr: (id: string) => Promise<string>
   setRuleStr: (id: string, str: string) => Promise<void>
   getLocalConfig: (id?: string) => Promise<import('../../../shared/local-config').LocalDraft>
-  getLocalNode: (name?: string) => Promise<import('../../../shared/local-config').LocalObject>
-  createLocalNodes: (values: import('../../../shared/local-config').LocalObject[]) => Promise<void>
+  getLocalNode: (
+    name?: string,
+    id?: string
+  ) => Promise<import('../../../shared/local-config').LocalObject>
+  createLocalNodes: (
+    values: import('../../../shared/local-config').LocalObject[],
+    id?: string
+  ) => Promise<void>
   saveLocalNode: (
     name: string,
     value: import('../../../shared/local-config').LocalObject,
-    expected: import('../../../shared/local-config').LocalObject
+    expected: import('../../../shared/local-config').LocalObject,
+    id?: string
   ) => Promise<void>
   removeLocalNode: (
     name: string,
-    expected: import('../../../shared/local-config').LocalObject
+    expected: import('../../../shared/local-config').LocalObject,
+    id?: string
   ) => Promise<void>
   getLocalRulesEditor: () => Promise<import('../../../shared/local-config').LocalRuleEditor>
   saveLocalRules: (
@@ -161,13 +163,13 @@ interface IpcApi {
     kind: 'proxy-providers' | 'rule-providers',
     name: string | undefined,
     nextName: string,
-    value: import('../../../shared/local-config').LocalObject,
+    value: import('../../../shared/local-config').LocalObject | null,
     expected?: import('../../../shared/local-config').LocalObject
   ) => Promise<void>
   previewLocalConfig: (id?: string) => Promise<import('../../../shared/local-config').LocalPreview>
-  exportLocalConfig: () => Promise<
-    import('../../../shared/local-config').LocalPreview & { path?: string }
-  >
+  exportLocalConfig: (
+    id?: string
+  ) => Promise<import('../../../shared/local-config').LocalPreview & { path?: string }>
   getFilePath: (ext: string[], title?: string, filterName?: string) => Promise<string[] | undefined>
   readTextFile: (filePath: string) => Promise<string>
   readImageFileDataURL: (filePath: string) => Promise<string>
@@ -181,13 +183,8 @@ interface IpcApi {
   quitWithoutCore: () => Promise<void>
   // System
   triggerSysProxy: (enable: boolean) => Promise<void>
-  checkTunPermissions: () => Promise<boolean>
   grantTunPermissions: () => Promise<void>
-  manualGrantCorePermition: () => Promise<void>
-  checkAdminPrivileges: () => Promise<boolean>
-  restartAsAdmin: () => Promise<void>
   checkMihomoCorePermissions: () => Promise<boolean>
-  checkHighPrivilegeCore: () => Promise<boolean>
   showTunPermissionDialog: () => Promise<boolean>
   showErrorDialog: (title: string, message: string) => Promise<void>
   openUWPTool: () => Promise<void>
@@ -196,10 +193,6 @@ interface IpcApi {
   setNativeTheme: (theme: 'system' | 'light' | 'dark') => Promise<void>
   copyEnv: (type: 'bash' | 'cmd' | 'powershell' | 'fish' | 'nushell') => Promise<void>
   // Update
-  windowsUpdateState: () => Promise<WindowsUpdateState>
-  checkWindowsUpdate: () => Promise<WindowsUpdateState>
-  downloadWindowsUpdate: () => Promise<WindowsUpdateState>
-  installWindowsUpdate: () => Promise<WindowsUpdateState>
   getVersion: () => Promise<string>
   platform: () => Promise<NodeJS.Platform>
   // Backup
@@ -224,6 +217,12 @@ interface IpcApi {
   subStoreFrontendPort: () => Promise<number>
   subStoreSubs: () => Promise<ISubStoreSub[]>
   subStoreCollections: () => Promise<ISubStoreSub[]>
+  shouldUseSubStoreNativeView: () => Promise<boolean>
+  showSubStoreView: (
+    url: string,
+    bounds: { x: number; y: number; width: number; height: number }
+  ) => Promise<boolean>
+  hideSubStoreView: () => Promise<void>
   // Theme
   resolveThemes: () => Promise<{ key: string; label: string; content: string }[]>
   fetchThemes: () => Promise<void>
@@ -241,6 +240,7 @@ interface IpcApi {
   triggerMainWindow: () => Promise<void>
   showFloatingWindow: () => Promise<void>
   closeFloatingWindow: () => Promise<void>
+  recreateFloatingWindow: () => Promise<void>
   showContextMenu: () => Promise<void>
   getMainWindowState: () => Promise<MainWindowState>
   minimizeMainWindow: () => Promise<void>
@@ -281,10 +281,6 @@ const ipc = new Proxy({} as IpcApi, {
 
 // 导出所有 IPC 方法
 export const {
-  macServiceStatus,
-  macServiceLogs,
-  installMacService,
-  uninstallMacService,
   // Mihomo API
   mihomoVersion,
   mihomoCloseConnection,
@@ -382,13 +378,8 @@ export const {
   quitWithoutCore,
   // System
   triggerSysProxy,
-  checkTunPermissions,
   grantTunPermissions,
-  manualGrantCorePermition,
-  checkAdminPrivileges,
-  restartAsAdmin,
   checkMihomoCorePermissions,
-  checkHighPrivilegeCore,
   showTunPermissionDialog,
   showErrorDialog,
   openUWPTool,
@@ -397,10 +388,6 @@ export const {
   setNativeTheme,
   copyEnv,
   // Update
-  windowsUpdateState,
-  checkWindowsUpdate,
-  downloadWindowsUpdate,
-  installWindowsUpdate,
   getVersion,
   // Backup
   webdavBackup,
@@ -421,6 +408,9 @@ export const {
   subStoreFrontendPort,
   subStoreSubs,
   subStoreCollections,
+  shouldUseSubStoreNativeView,
+  showSubStoreView,
+  hideSubStoreView,
   // Theme
   resolveThemes,
   fetchThemes,
@@ -438,6 +428,7 @@ export const {
   triggerMainWindow,
   showFloatingWindow,
   closeFloatingWindow,
+  recreateFloatingWindow,
   showContextMenu,
   setAlwaysOnTop,
   isAlwaysOnTop,

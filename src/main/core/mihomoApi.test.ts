@@ -152,7 +152,7 @@ describe('lightweight UI streams', () => {
     expect(mocks.sockets.every((socket) => socket.close.mock.calls.length === 1)).toBe(true)
   })
 
-  it('does not keep an unused Linux traffic stream for a migrated showTraffic preference', async () => {
+  it('keeps the Linux traffic stream for a migrated showTraffic preference', async () => {
     Object.defineProperty(process, 'platform', { value: 'linux' })
     const api = await import('./mihomoApi')
     const { lightweightState } = await import('../lightweight')
@@ -161,8 +161,7 @@ describe('lightweight UI streams', () => {
     await api.startMihomoTraffic()
     lightweightState.enterIfCurrent(lightweightState.requestEntry())
     await settle()
-    expect(mocks.sockets[0].close).toHaveBeenCalledOnce()
-    await api.startMihomoTraffic()
+    expect(mocks.sockets[0].close).not.toHaveBeenCalled()
     expect(mocks.sockets).toHaveLength(1)
   })
 })

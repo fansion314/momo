@@ -9,17 +9,9 @@ const geoCommit = '1234686cec4ff41207931ee441a13ea4e26ebf13'
 
 const platform = process.env.MOMO_RESOURCE_PLATFORM || `${process.platform}-${process.arch}`
 const nativeAssets = {
-  'win32-x64': [
-    'sysproxy.win32-x64-msvc.node',
-    'f292cf74413c8eaaf9d6d6ed95eec110226394f9a6c11ec00a749a830ddf7217'
-  ],
   'linux-x64': [
     'sysproxy.linux-x64-gnu.node',
     '665048e01326bb71cc2059223cb107057ab744f09674cc711193e10eaf416f18'
-  ],
-  'darwin-arm64': [
-    'sysproxy.darwin-arm64.node',
-    'f379d2a153d81d8710707c861b0c62ff015953dda357979a94169f0a1b793e60'
   ]
 }
 const nativeAsset = nativeAssets[platform]

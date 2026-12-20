@@ -215,16 +215,22 @@ function normalizeCustomHome(value?: string): string | undefined {
 
 export async function updateProfileItem(
   item: IProfileItem,
-  sourceOptions?: LocalSubscriptionOptions
+  sourceOptions?: LocalSubscriptionOptions | null
 ): Promise<void> {
   const customHome = normalizeCustomHome(item.customHome)
   const previous = await getProfileItem(item.id)
+  if (sourceOptions === null && previous?.nodeSource && typeof previous.nodeSource === 'object') {
+    const { removeLocalSource } = await import('../local/service')
+    await removeLocalSource(item.id)
+  }
   await updateProfileConfig((config) => {
     const index = config.items.findIndex((i) => i.id === item.id)
     if (index === -1) {
       throw new Error('Profile not found')
     }
-    config.items[index] = { ...item, customHome }
+    const nextItem: IProfileItem = { ...item, customHome }
+    if (sourceOptions === null) delete nextItem.nodeSource
+    config.items[index] = nextItem
     return config
   })
   if (sourceOptions) {
@@ -327,6 +333,10 @@ export async function removeProfileItem(id: string): Promise<void> {
     await removePluginForProfile(item.pluginId, id)
     mainWindow?.webContents.send('pluginConfigUpdated')
     return
+  }
+  if (item?.nodeSource && typeof item.nodeSource === 'object') {
+    const { removeLocalSource } = await import('../local/service')
+    await removeLocalSource(id)
   }
   await withProfileRemoval(id, () => removeProfileItemCore(id))
 }
@@ -486,6 +496,24 @@ function parsedProfileSummary(parsed: Record<string, unknown>): string {
   })
 }
 
+function buildSubStoreUrl(
+  rawUrl: string,
+  useProxy: boolean | undefined,
+  mixedPort: number
+): string {
+  const trimmed = rawUrl.trim()
+  if (!isHttpUrl(trimmed) && !subStorePort) throw new Error('Sub-Store service is not running')
+  const urlObj = isHttpUrl(trimmed)
+    ? new URL(trimmed)
+    : new URL(trimmed, `http://127.0.0.1:${subStorePort}`)
+  urlObj.searchParams.set('target', 'ClashMeta')
+  urlObj.searchParams.set('noCache', 'true')
+  if (useProxy && mixedPort !== 0) {
+    urlObj.searchParams.set('proxy', `http://127.0.0.1:${mixedPort}`)
+  }
+  return urlObj.toString()
+}
+
 async function fetchAndValidateSubscription(options: FetchOptions): Promise<FetchResult> {
   const { url, useProxy, mixedPort, userAgent, authToken, timeout, substore, maxAliasCount } =
     options
@@ -512,13 +540,7 @@ async function fetchAndValidateSubscription(options: FetchOptions): Promise<Fetc
     | false = false
 
   if (substore) {
-    const urlObj = new URL(`http://127.0.0.1:${subStorePort}${url}`)
-    urlObj.searchParams.set('target', 'ClashMeta')
-    urlObj.searchParams.set('noCache', 'true')
-    if (useProxy && mixedPort !== 0) {
-      urlObj.searchParams.set('proxy', `http://127.0.0.1:${mixedPort}`)
-    }
-    requestUrl = urlObj.toString()
+    requestUrl = buildSubStoreUrl(url, useProxy, mixedPort)
   } else if (useProxy && mixedPort !== 0) {
     proxy = { protocol: 'http', host: '127.0.0.1', port: mixedPort }
   }
@@ -558,6 +580,14 @@ async function fetchAndValidateSubscription(options: FetchOptions): Promise<Fetc
   }
 
   const decryptedData = await decryptAgeContent(data, options.ageSecretKey, 'subscription')
+  if (looksLikeHtml(decryptedData)) {
+    await profileLogger.warn(
+      `Remote profile is an HTML page url=${redactedUrl} mode=${fetchMode} status=${res.status}`
+    )
+    throw new Error(
+      'Subscription failed: The server returned a web page instead of a profile. It may be an error or verification page.'
+    )
+  }
   const parsed = parse(decryptedData, { maxAliasCount }) as Record<string, unknown> | null
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     await profileLogger.warn(
@@ -751,12 +781,11 @@ export async function getProfileImportInfo(
       }
     | false = false
   if (item.substore) {
-    const url = new URL(`http://127.0.0.1:${subStorePort}${item.url}`)
-    url.searchParams.set('target', 'ClashMeta')
-    url.searchParams.set('noCache', 'true')
-    if (item.useProxy && mixedPort !== 0)
-      url.searchParams.set('proxy', `http://127.0.0.1:${mixedPort}`)
-    requestUrl = url.toString()
+    try {
+      requestUrl = buildSubStoreUrl(item.url, item.useProxy, mixedPort)
+    } catch {
+      return fallbackName ? { name: fallbackName } : {}
+    }
   } else if (item.useProxy && mixedPort !== 0) {
     proxy = { protocol: 'http', host: '127.0.0.1', port: mixedPort }
   }
@@ -890,6 +919,15 @@ export async function setProfileStr(id: string, content: string): Promise<void> 
   await withLocalProfileScope(id, () => withLocalConfigWrite(save))
 }
 
+// 用户在界面上直接改写的订阅内容（编辑文件、编辑隧道、重新加载本地订阅）：先交核心校验，不通过就抛错并保留旧文件，
+// 否则坏内容一旦写入，当前订阅的热加载和重启核心都会失败，所有节点都不可用
+export async function saveProfileStr(id: string, content: string): Promise<void> {
+  const item = await getProfileItem(id)
+  if (!item) throw new Error(`Profile ${id} was not found`)
+  await validateProfileCandidate(item, content)
+  await setProfileStr(id, content)
+}
+
 // 当前订阅的内容已替换：热加载，失败则回退到重启核心
 async function reloadCurrentProfile(): Promise<void> {
   try {
@@ -913,6 +951,13 @@ export async function getProfile(id: string | undefined): Promise<IMihomoConfig>
   return await parseProfileContent(id, await getProfileStr(id), item?.ageSecretKey)
 }
 
+// 订阅服务器出错时常返回 HTML 错误页（验证页、404 页等），doctype 和标签的大小写都不固定。
+// 只认大写的 <!DOCTYPE 时，<!doctype html> 开头的内容会报出看不懂的 YAML 解析错误（#855）
+function looksLikeHtml(content: string): boolean {
+  const head = content.trimStart().slice(0, 500)
+  return /^<!doctype\b/i.test(head) || /^<html\b/i.test(head) || /<style[^>]*>/i.test(head)
+}
+
 export async function parseProfileContent(
   id: string | undefined,
   content: string,
@@ -921,13 +966,7 @@ export async function parseProfileContent(
   const profile = await decryptAgeContent(content, ageSecretKey, `profile "${id || 'default'}"`)
 
   // 检测是否为 HTML 内容（订阅返回错误页面）
-  const trimmed = profile.trim()
-  if (
-    trimmed.startsWith('<!DOCTYPE') ||
-    trimmed.startsWith('<html') ||
-    trimmed.startsWith('<HTML') ||
-    /<style[^>]*>/i.test(trimmed.slice(0, 500))
-  ) {
+  if (looksLikeHtml(profile)) {
     throw new Error(
       `Profile "${id}" contains HTML instead of YAML. The subscription may have returned an error page. Please re-import or update the subscription.`
     )

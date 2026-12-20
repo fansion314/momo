@@ -1,8 +1,5 @@
-import { execFileSync } from 'child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'fs'
-import { tmpdir } from 'os'
-import { extname, join } from 'path'
-import { app, ipcMain, Menu, nativeImage, shell, systemPreferences, Tray } from 'electron'
+import { existsSync } from 'fs'
+import { app, ipcMain, Menu, nativeImage, shell, Tray } from 'electron'
 import { t } from 'i18next'
 import { isLightweightMode, subscribeLightweightMode } from '../lightweight'
 import {
@@ -13,11 +10,7 @@ import {
   patchAppConfig,
   patchControledMihomoConfig
 } from '../config'
-import { DEFAULT_MIHOMO_PORTS } from '../../shared/appConfig'
-import icoIcon from '../../../resources/icon.ico?asset'
-import icoIconBlue from '../../../resources/icon_blue.ico?asset'
-import icoIconRed from '../../../resources/icon_red.ico?asset'
-import icoIconGreen from '../../../resources/icon_green.ico?asset'
+import { DEFAULT_DELAY_TEST_CONCURRENCY, DEFAULT_MIHOMO_PORTS } from '../../shared/appConfig'
 import pngIcon from '../../../resources/icon.png?asset'
 import pngIconBlue from '../../../resources/icon_blue.png?asset'
 import pngIconRed from '../../../resources/icon_red.png?asset'
@@ -26,8 +19,8 @@ import templateIcon from '../../../resources/iconTemplate.png?asset'
 import {
   mihomoChangeProxy,
   mihomoCloseAllConnections,
-  mihomoGroupDelay,
   mihomoGroups,
+  mihomoProxyDelay,
   patchMihomoConfig,
   getTrayIconStatus,
   calculateTrayIconStatus
@@ -35,14 +28,10 @@ import {
 import { mainWindow, showMainWindow, triggerMainWindow } from '../window'
 import { dataDir, logDir, mihomoCoreDir, mihomoWorkDir } from '../utils/dirs'
 import { triggerSysProxy } from '../sys/sysproxy'
-import {
-  quitWithoutCore,
-  checkMihomoCorePermissions,
-  requestTunPermissions,
-  restartAsAdmin
-} from '../core/manager'
+import { quitWithoutCore, checkMihomoCorePermissions, requestTunPermissions } from '../core/manager'
 import { trayLogger } from '../utils/logger'
 import { writeClipboardText } from '../utils/clipboard'
+import { mapWithConcurrency } from '../utils/concurrency'
 import { floatingWindow, triggerFloatingWindow } from './floatingWindow'
 import { createLightweightMenuItem } from './lightweight-menu'
 
@@ -58,13 +47,32 @@ function refreshLightweightMenuState(): void {
 }
 
 subscribeLightweightMode(refreshLightweightMenuState)
-// macOS 流量显示状态，避免异步读取配置导致的时序问题
-let macTrafficIconEnabled = false
 type TrayIconStatus = 'white' | 'blue' | 'green' | 'red'
 type TrayImage = Electron.NativeImage | string
 type CustomTrayIconKey = keyof ICustomTrayIcons
 const customTrayIconSize = 16
 const customTrayIconScaleFactors = [1, 1.25, 1.5, 2, 2.5, 3]
+
+// 内核的 /group/:name/delay 会把组内节点一次性全部发出去，无视"延迟测试并发数"设置，
+// 校园网等限制并发连接的网络下会全部超时（#1507）。和代理组页面一样按并发数逐个节点测。
+async function testGroupDelay(group: IMihomoMixedGroup): Promise<void> {
+  const { delayTestConcurrency } = await getAppConfig()
+  const concurrency =
+    delayTestConcurrency && delayTestConcurrency > 0
+      ? delayTestConcurrency
+      : DEFAULT_DELAY_TEST_CONCURRENCY
+  await mapWithConcurrency(group.all, concurrency, async (proxy) => {
+    try {
+      await mihomoProxyDelay(
+        proxy.name,
+        group.testUrl,
+        'provider-name' in proxy ? proxy['provider-name'] : undefined
+      )
+    } catch {
+      // 超时等失败由内核记进节点的延迟历史，不影响其余节点
+    }
+  })
+}
 
 export const buildContextMenu = async (): Promise<Menu> => {
   // 添加调试日志
@@ -115,7 +123,7 @@ export const buildContextMenu = async (): Promise<Menu> => {
               type: 'normal' as const,
               click: async (): Promise<void> => {
                 try {
-                  await mihomoGroupDelay(group.name, group.testUrl)
+                  await testGroupDelay(group)
                   mainWindow?.webContents.send('groupsUpdated')
                 } catch (error) {
                   await trayLogger.error(`Failed to test proxy group delay: ${group.name}`, error)
@@ -275,25 +283,13 @@ export const buildContextMenu = async (): Promise<Menu> => {
               const hasPermissions = await checkMihomoCorePermissions()
 
               if (!hasPermissions) {
-                if (process.platform === 'win32') {
-                  try {
-                    await restartAsAdmin()
-                    return
-                  } catch (error) {
-                    await trayLogger.error('Failed to restart as admin from tray', error)
-                    item.checked = false
-                    ipcMain.emit('updateTrayMenu')
-                    return
-                  }
-                } else {
-                  try {
-                    await requestTunPermissions()
-                  } catch (error) {
-                    await trayLogger.error('Failed to grant TUN permissions from tray', error)
-                    item.checked = false
-                    ipcMain.emit('updateTrayMenu')
-                    return
-                  }
+                try {
+                  await requestTunPermissions()
+                } catch (error) {
+                  await trayLogger.error('Failed to grant TUN permissions from tray', error)
+                  item.checked = false
+                  ipcMain.emit('updateTrayMenu')
+                  return
                 }
               }
             } catch (error) {
@@ -417,93 +413,21 @@ export const buildContextMenu = async (): Promise<Menu> => {
 }
 
 async function createTrayInternal(): Promise<void> {
-  const { useDockIcon = true, swapTrayClick = false } = await getAppConfig()
-  if (process.platform === 'linux') {
-    tray = new Tray(pngIcon)
-    trayMenu = await buildContextMenu()
-    tray.setContextMenu(trayMenu)
-  }
-  if (process.platform === 'darwin') {
-    const icon = nativeImage.createFromPath(templateIcon).resize({ height: 16 })
-    icon.setTemplateImage(true)
-    tray = new Tray(icon)
-  }
-  if (process.platform === 'win32') {
-    tray = new Tray(icoIcon)
-  }
+  const { swapTrayClick = false } = await getAppConfig()
+  tray = new Tray(pngIcon)
+  trayMenu = await buildContextMenu()
+  tray.setContextMenu(trayMenu)
   await updateTrayToolTip()
   tray?.setIgnoreDoubleClickEvents(true)
 
   await updateTrayIcon()
 
-  if (process.platform === 'darwin') {
-    if (!useDockIcon) {
-      hideDockIcon()
-    }
-    // 移除旧监听器防止累积
-    ipcMain.removeAllListeners('trayIconUpdate')
-    ipcMain.on('trayIconUpdate', async (_, png: string, enabled: boolean, colored = false) => {
-      macTrafficIconEnabled = enabled
-      const appConfig = await getAppConfig()
-      const status = await getTrayIconStatus()
-      const customIcon = createCustomTrayImageForStatus(appConfig, status)
-      if (customIcon) {
-        tray?.setImage(customIcon)
-        await updateTrayToolTip(undefined, undefined, true)
-        return
-      }
-      const image = nativeImage.createFromDataURL(png).resize({ height: 16 })
-      // 带状态色的图不能当 template image，否则 macOS 只取 alpha 通道，颜色会被丢掉（#1143）
-      image.setTemplateImage(!colored)
-      tray?.setImage(image)
-      await updateTrayToolTip(undefined, undefined, false)
-    })
-    // macOS 默认行为：左键显示窗口，右键显示菜单
-    tray?.addListener('click', async () => {
-      if (swapTrayClick) {
-        await updateTrayMenu()
-      } else {
-        triggerMainWindow()
-      }
-    })
-    tray?.addListener('right-click', async () => {
-      if (swapTrayClick) {
-        triggerMainWindow()
-      } else {
-        await updateTrayMenu()
-      }
-    })
-  }
-  if (process.platform === 'win32') {
-    tray?.addListener('click', async () => {
-      if (swapTrayClick) {
-        await updateTrayMenu()
-      } else {
-        triggerMainWindow()
-      }
-    })
-    tray?.addListener('right-click', async () => {
-      if (swapTrayClick) {
-        triggerMainWindow()
-      } else {
-        await updateTrayMenu()
-      }
-    })
-  }
-  if (process.platform === 'linux') {
-    tray?.addListener('click', async () => {
-      if (swapTrayClick) {
-        await updateTrayMenu()
-      } else {
-        triggerMainWindow()
-      }
-    })
-    // 移除旧监听器防止累积
-    ipcMain.removeAllListeners('updateTrayMenu')
-    ipcMain.on('updateTrayMenu', async () => {
-      await updateTrayMenu()
-    })
-  }
+  tray.addListener('click', async () => {
+    if (swapTrayClick) await updateTrayMenu()
+    else triggerMainWindow()
+  })
+  ipcMain.removeAllListeners('updateTrayMenu')
+  ipcMain.on('updateTrayMenu', async () => updateTrayMenu())
 }
 
 async function updateTrayMenu(): Promise<void> {
@@ -621,20 +545,11 @@ export async function hideDockIcon(): Promise<void> {
 }
 
 const getIconPaths = (): Record<TrayIconStatus, string> => {
-  if (process.platform === 'win32') {
-    return {
-      white: icoIcon,
-      blue: icoIconBlue,
-      green: icoIconGreen,
-      red: icoIconRed
-    }
-  } else {
-    return {
-      white: pngIcon,
-      blue: pngIconBlue,
-      green: pngIconGreen,
-      red: pngIconRed
-    }
+  return {
+    white: pngIcon,
+    blue: pngIconBlue,
+    green: pngIconGreen,
+    red: pngIconRed
   }
 }
 
@@ -652,20 +567,12 @@ export async function getTrayTrafficStyle(): Promise<ITrayTrafficStyle> {
     source.getSize().height > customTrayIconSize * 8
       ? source.resize({ height: customTrayIconSize * 8, quality: 'best' })
       : source
-  // template image 由系统按菜单栏外观自动反色，自己上色时只能跟随系统外观。
-  // 这里读系统级设置而不是 nativeTheme：后者会被应用内的浅色/深色主题覆盖，而菜单栏跟的是系统。
-  const systemDark =
-    process.platform === 'darwin' &&
-    systemPreferences.getUserDefault('AppleInterfaceStyle', 'string') === 'Dark'
-
   const textColor =
     trayTrafficTextColor === 'white'
       ? '#ffffff'
       : trayTrafficTextColor === 'black'
         ? '#000000'
-        : colored && systemDark
-          ? '#ffffff'
-          : '#000000'
+        : '#000000'
 
   return {
     icon: icon.isEmpty() ? '' : icon.toDataURL(),
@@ -710,29 +617,6 @@ function createMultiScaleTrayImage(icon: Electron.NativeImage): Electron.NativeI
   return fallback
 }
 
-function createMacIconImage(iconPath: string): Electron.NativeImage | null {
-  if (process.platform !== 'darwin') return null
-  if (!['.ico', '.icns'].includes(extname(iconPath).toLowerCase())) return null
-
-  let tempDir = ''
-  try {
-    tempDir = mkdtempSync(join(tmpdir(), 'clash-momo-tray-icon-'))
-    const pngPath = join(tempDir, 'icon.png')
-    execFileSync('sips', ['-s', 'format', 'png', iconPath, '--out', pngPath], {
-      stdio: 'ignore',
-      timeout: 5000
-    })
-    const icon = nativeImage.createFromBuffer(readFileSync(pngPath))
-    return icon.isEmpty() ? null : icon
-  } catch {
-    return null
-  } finally {
-    if (tempDir) {
-      rmSync(tempDir, { recursive: true, force: true })
-    }
-  }
-}
-
 function createCustomTrayImage(customTrayIcon: string): TrayImage | null {
   if (!customTrayIcon) return null
 
@@ -745,16 +629,8 @@ function createCustomTrayImage(customTrayIcon: string): TrayImage | null {
 
   if (!existsSync(customTrayIcon)) return null
 
-  const iconExt = extname(customTrayIcon).toLowerCase()
-  let icon = nativeImage.createFromPath(customTrayIcon)
-  if (icon.isEmpty()) {
-    icon = createMacIconImage(customTrayIcon) || nativeImage.createEmpty()
-  }
+  const icon = nativeImage.createFromPath(customTrayIcon)
   if (icon.isEmpty()) return null
-
-  if (process.platform === 'win32' && iconExt === '.ico') {
-    return customTrayIcon
-  }
   if (process.platform === 'linux') {
     return customTrayIcon
   }
@@ -865,11 +741,6 @@ export function updateTrayIconImmediate(sysProxyEnabled: boolean, tunEnabled: bo
         await updateTrayToolTip(sysProxyEnabled, tunEnabled, true)
         return
       }
-      // macOS 流量显示开启时，由 trayIconUpdate 负责图标更新
-      if (process.platform === 'darwin' && macTrafficIconEnabled) {
-        await updateTrayToolTip(sysProxyEnabled, tunEnabled, false)
-        return
-      }
       const iconPath = disableTrayIconColor ? iconPaths.white : iconPaths[status]
       setTrayImage(iconPath)
       await updateTrayToolTip(sysProxyEnabled, tunEnabled, false)
@@ -892,11 +763,6 @@ export async function updateTrayIcon(): Promise<void> {
     if (customIcon) {
       tray.setImage(customIcon)
       await updateTrayToolTip(undefined, undefined, true)
-      return
-    }
-    // macOS 流量显示开启时，由 trayIconUpdate 负责图标更新
-    if (process.platform === 'darwin' && macTrafficIconEnabled) {
-      await updateTrayToolTip(undefined, undefined, false)
       return
     }
     const iconPath = disableTrayIconColor ? iconPaths.white : iconPaths[status]

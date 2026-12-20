@@ -1,17 +1,9 @@
 const { existsSync } = require('fs')
 const { join, dirname } = require('path')
-const os = require('os')
-const { usesLegacyWindowsBinding } = require('./windows-version')
-
 const { platform, arch } = process
 
 let nativeBinding = null
 let loadError = null
-
-function isLegacyWindows() {
-  if (platform !== 'win32') return false
-  return usesLegacyWindowsBinding(os.release())
-}
 
 function isMusl() {
   // 优先使用 process.report（Node.js 12+，最可靠）
@@ -30,30 +22,13 @@ function isMusl() {
 }
 
 function getBindingName() {
-  const legacyWindows = isLegacyWindows()
-  switch (platform) {
-    case 'win32':
-      if (arch === 'x64')
-        return legacyWindows ? 'sysproxy.win32-x64-msvc-win7.node' : 'sysproxy.win32-x64-msvc.node'
-      if (arch === 'ia32')
-        return legacyWindows
-          ? 'sysproxy.win32-ia32-msvc-win7.node'
-          : 'sysproxy.win32-ia32-msvc.node'
-      if (arch === 'arm64') return 'sysproxy.win32-arm64-msvc.node'
-      break
-    case 'darwin':
-      if (arch === 'x64') return 'sysproxy.darwin-x64.node'
-      if (arch === 'arm64') return 'sysproxy.darwin-arm64.node'
-      break
-    case 'linux':
-      if (isMusl()) {
-        if (arch === 'x64') return 'sysproxy.linux-x64-musl.node'
-        if (arch === 'arm64') return 'sysproxy.linux-arm64-musl.node'
-      } else {
-        if (arch === 'x64') return 'sysproxy.linux-x64-gnu.node'
-        if (arch === 'arm64') return 'sysproxy.linux-arm64-gnu.node'
-      }
-      break
+  if (platform !== 'linux') throw new Error(`Unsupported platform: ${platform}-${arch}`)
+  if (isMusl()) {
+    if (arch === 'x64') return 'sysproxy.linux-x64-musl.node'
+    if (arch === 'arm64') return 'sysproxy.linux-arm64-musl.node'
+  } else {
+    if (arch === 'x64') return 'sysproxy.linux-x64-gnu.node'
+    if (arch === 'arm64') return 'sysproxy.linux-arm64-gnu.node'
   }
   throw new Error(`Unsupported platform: ${platform}-${arch}`)
 }

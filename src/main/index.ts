@@ -1,8 +1,5 @@
-import { execFile } from 'child_process'
-import { promisify } from 'util'
 import { electronApp, optimizer } from '@electron-toolkit/utils'
-import { app, dialog, ipcMain } from 'electron'
-import i18next from 'i18next'
+import { app, ipcMain } from 'electron'
 import { initI18n } from '../shared/i18n'
 import { registerIpcMainHandlers } from './utils/ipc'
 import { getAppConfig, patchAppConfig } from './config'
@@ -11,14 +8,17 @@ import {
   completeCoreInitialization,
   startCoreForStartup,
   checkAdminRestartForTun,
-  checkHighPrivilegeCore,
-  restartAsAdmin,
   initAdminStatus,
-  checkAdminPrivileges,
   initCoreWatcher
 } from './core/manager'
 import { createTray } from './resolve/tray'
-import { init, initBasic, safeShowErrorBox, startSubStoreServices } from './utils/init'
+import {
+  init,
+  initBasic,
+  safeShowErrorBox,
+  showErrorBoxAsync,
+  startSubStoreServices
+} from './utils/init'
 import { initShortcut } from './resolve/shortcut'
 import { initProfileUpdater } from './core/profileUpdater'
 import { startMonitor } from './resolve/trafficMonitor'
@@ -43,52 +43,8 @@ import {
   getSystemLanguage
 } from './lifecycle'
 import { configureAppPaths } from './utils/dirs'
-import { initWindowsUpdater } from './resolve/windows-updater'
 import { subscribeAppConfig } from './config/app'
 import { stopMcpServer, syncMcpServer } from './mcp'
-
-async function getWindowsPowerShellMajorVersion(): Promise<number | null> {
-  // 仅 PS 3.0+ 写入 \3\ 键（\1\ 键恒为 2.0，不可用）。
-  try {
-    const { stdout } = await promisify(execFile)(
-      'reg',
-      [
-        'query',
-        'HKLM\\SOFTWARE\\Microsoft\\PowerShell\\3\\PowerShellEngine',
-        '/v',
-        'PowerShellVersion'
-      ],
-      { encoding: 'utf8', timeout: 5000, windowsHide: true }
-    )
-    const version = stdout.match(/PowerShellVersion\s+REG_\w+\s+([^\s]+)/)?.[1]
-    const major = version ? parseInt(version.split('.')[0], 10) : NaN
-    return isNaN(major) ? null : major
-  } catch (error) {
-    // 退出码 1 = 键不存在（Win7 仅 PS 2.0）；超时被杀或其他异常视为未知，不阻断。
-    const err = error as { killed?: boolean; code?: number | string }
-    return !err.killed && err.code === 1 ? 2 : null
-  }
-}
-
-// 尽早并行检查，但不再阻塞 Electron 初始化和首窗创建。
-const windowsPowerShellVersionPromise =
-  process.platform === 'win32' ? getWindowsPowerShellMajorVersion() : Promise.resolve(null)
-
-async function ensureSupportedWindowsPowerShell(): Promise<boolean> {
-  const major = await windowsPowerShellVersionPromise
-  if (major === null || major >= 5) return true
-
-  const isZh = Intl.DateTimeFormat().resolvedOptions().locale?.startsWith('zh')
-  await dialog.showMessageBox({
-    type: 'warning',
-    title: isZh ? '需要更新 PowerShell' : 'PowerShell Update Required',
-    message: isZh
-      ? `检测到您的 PowerShell 版本为 ${major}.x，部分功能需要 PowerShell 5.1 才能正常运行。\n\n请访问 Microsoft 官网下载并安装 Windows Management Framework 5.1。`
-      : `Detected PowerShell version ${major}.x. Some features require PowerShell 5.1.\n\nPlease install Windows Management Framework 5.1 from the Microsoft website.`
-  })
-  app.quit()
-  return false
-}
 
 configureAppPaths()
 
@@ -160,10 +116,10 @@ function queueLaunchTarget(target: LaunchTarget): void {
         await rendererReady
         window.webContents.send('openPluginFile', payload)
       } catch (e) {
-        safeShowErrorBox('plugins.previewFailed', `${e}`)
+        showErrorBoxAsync('plugins.previewFailed', `${e}`)
       }
     })
-    .catch((e) => safeShowErrorBox('common.error.default', `${e}`))
+    .catch((e) => showErrorBoxAsync('common.error.default', `${e}`))
 }
 
 interface RendererFirstContentWaiter {
@@ -223,8 +179,7 @@ app.on('open-file', (event, filePath) => {
 const initPromise = (async () => {
   await initBasic()
 
-  const adminPromise: Promise<boolean> =
-    process.platform === 'win32' ? checkAdminPrivileges().catch(() => false) : Promise.resolve(true)
+  const adminPromise: Promise<boolean> = Promise.resolve(true)
 
   const appConfigPromise = (async () => {
     try {
@@ -246,38 +201,6 @@ const initPromise = (async () => {
   return { appConfig: await appConfigPromise, adminPromise }
 })()
 
-async function ensureNoHighPrivilegeCore(isAdmin: boolean): Promise<boolean> {
-  if (process.platform !== 'win32' || isAdmin) return true
-
-  try {
-    if (!(await checkHighPrivilegeCore())) return true
-
-    const choice = dialog.showMessageBoxSync({
-      type: 'warning',
-      title: i18next.t('core.highPrivilege.title'),
-      message: i18next.t('core.highPrivilege.message'),
-      buttons: [i18next.t('common.confirm'), i18next.t('common.cancel')],
-      defaultId: 0,
-      cancelId: 1
-    })
-
-    if (choice === 0) {
-      try {
-        await restartAsAdmin(false)
-        app.exit(0)
-      } catch (error) {
-        safeShowErrorBox('common.error.adminRequired', `${error}`)
-      }
-    } else {
-      app.exit(0)
-    }
-    return false
-  } catch (e) {
-    mainLogger.error('Failed to check high privilege core', e)
-    return true
-  }
-}
-
 app
   .whenReady()
   .then(async () => {
@@ -288,10 +211,9 @@ app
 
     // 安全检查尽早并行执行，但只用一个布尔 gate 控制核心启动。
     const startupSafetyPromise = (async (): Promise<boolean> => {
-      const isAdmin = await adminPromise
+      await adminPromise
       await initAdminStatus()
-      if (!(await ensureSupportedWindowsPowerShell())) return false
-      return ensureNoHighPrivilegeCore(isAdmin)
+      return true
     })().catch((error) => {
       mainLogger.error('Startup safety checks failed', error)
       return false
@@ -323,7 +245,6 @@ app
     rendererFirstContentWaiter.startTimeout()
     await rendererFirstContentWaiter.promise
     markInitialRendererReady()
-    initWindowsUpdater()
 
     // 首窗完成加载后再启动磁盘和子进程密集型任务，避免与 renderer 抢占冷启动资源。
     const runtimeInitPromise = startupSafetyPromise
@@ -345,8 +266,8 @@ app
       try {
         initCoreWatcher()
         const startPromises = await startCoreForStartup()
-        if (startPromises.length > 0) {
-          startPromises[0].then(async () => {
+        void Promise.allSettled(startPromises)
+          .then(async () => {
             await Promise.allSettled([
               initProfileUpdater().catch((e) =>
                 mainLogger.warn('Failed to init profile updater', e)
@@ -359,10 +280,10 @@ app
               )
             ])
           })
-        }
+          .catch((e) => mainLogger.warn('Failed post-core startup tasks', e))
         coreStarted = true
       } catch (e) {
-        safeShowErrorBox('mihomo.error.coreStartFailed', `${e}`)
+        showErrorBoxAsync('mihomo.error.coreStartFailed', `${e}`)
       } finally {
         // 安全检查通过后，即使自动启动失败，也允许用户手动重试。
         completeCoreInitialization(true)
@@ -378,16 +299,13 @@ app
       }
     })()
 
-    // macOS delivers cold-start targets through open-url/open-file; Windows/Linux put them in argv.
-    if (process.platform !== 'darwin') {
-      const initialDeepLink = findDeepLink(process.argv)
-      if (initialDeepLink) {
-        queueLaunchTarget({ type: 'deep-link', value: initialDeepLink })
-      } else {
-        const initialPluginFile = findPluginFile(process.argv)
-        if (initialPluginFile) {
-          queueLaunchTarget({ type: 'plugin-file', value: initialPluginFile })
-        }
+    const initialDeepLink = findDeepLink(process.argv)
+    if (initialDeepLink) {
+      queueLaunchTarget({ type: 'deep-link', value: initialDeepLink })
+    } else {
+      const initialPluginFile = findPluginFile(process.argv)
+      if (initialPluginFile) {
+        queueLaunchTarget({ type: 'plugin-file', value: initialPluginFile })
       }
     }
     launchTargetsReady = true

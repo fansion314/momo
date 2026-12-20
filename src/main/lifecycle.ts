@@ -1,12 +1,11 @@
-import { spawn, exec, execFileSync } from 'child_process'
-import { promisify } from 'util'
-import { stat } from 'fs/promises'
-import { existsSync, readFileSync } from 'fs'
-import { app, BaseWindow, powerMonitor } from 'electron'
+import { spawn } from 'child_process'
+import { readFileSync } from 'fs'
+import { app, powerMonitor } from 'electron'
 import { stopCoreForExit, cleanupCoreWatcher } from './core/manager'
-import { primeAdminPrivilegesCache } from './core/admin'
-import { triggerSysProxy, disableSysProxySync } from './sys/sysproxy'
-import { appConfigPath, exePath } from './utils/dirs'
+import { disableSysProxySync } from './sys/sysproxy'
+import { stopSSIDCheck } from './sys/ssid'
+import { stopMonitor } from './resolve/trafficMonitor'
+import { appConfigPath } from './utils/dirs'
 import { parse } from './utils/yaml'
 import { saveMainWindowState } from './window'
 
@@ -24,46 +23,12 @@ exit
 }
 
 export async function fixUserDataPermissions(): Promise<void> {
-  if (process.platform !== 'darwin') return
-
-  const userDataPath = app.getPath('userData')
-  if (!existsSync(userDataPath)) return
-
-  try {
-    const stats = await stat(userDataPath)
-    const currentUid = process.getuid?.() || 0
-
-    if (stats.uid === 0 && currentUid !== 0) {
-      const execPromise = promisify(exec)
-      const username = process.env.USER || process.env.LOGNAME
-      if (username) {
-        await execPromise(`chown -R "${username}:staff" "${userDataPath}"`)
-        await execPromise(`chmod -R u+rwX "${userDataPath}"`)
-      }
-    }
-  } catch {
-    // ignore
-  }
+  return
 }
 
 export function setupPlatformSpecifics(): void {
   if (process.platform === 'linux') {
     app.relaunch = customRelaunch
-  }
-
-  // https://github.com/electron/electron/issues/43278
-  // https://github.com/electron/electron/issues/36698
-  const electronMajor = parseInt(process.versions.electron.split('.')[0], 10) || 0
-  if (process.platform === 'win32' && !exePath().startsWith('C') && electronMajor < 38) {
-    app.commandLine.appendSwitch('in-process-gpu')
-  }
-
-  if (process.platform === 'win32') {
-    const elevated = isWindowsElevatedSync()
-    if (elevated === true) {
-      primeAdminPrivilegesCache(true)
-      app.commandLine.appendSwitch('disable-gpu-sandbox')
-    }
   }
 }
 
@@ -85,33 +50,9 @@ export function applyHardwareAccelerationConfig(): void {
   }
 }
 
-function isWindowsElevatedSync(): boolean | null {
-  if (process.platform !== 'win32') return false
-  try {
-    execFileSync('fltmc', [], { stdio: 'ignore', windowsHide: true, timeout: 800 })
-    return true
-  } catch {
-    // 只有成功结果可安全缓存；所有失败交给异步 fltmc + net session 回退确认。
-    return null
-  }
-}
-
-let sessionEndWindow: BaseWindow | null = null
-
 export function setupAppLifecycle(): void {
   let sysProxyDisabled = false
   let cleanupPromise: Promise<void> | null = null
-  let signalQuitRequested = false
-  const quitFromSignal = (): void => {
-    if (signalQuitRequested) return
-    signalQuitRequested = true
-    // Use before-quit's bounded cleanup for ordinary and service-managed cores.
-    app.quit()
-  }
-  if (process.platform === 'darwin') {
-    process.on('SIGTERM', quitFromSignal)
-    process.on('SIGINT', quitFromSignal)
-  }
 
   const withTimeout = async (promise: Promise<void>, timeout: number): Promise<void> => {
     let timeoutId: NodeJS.Timeout | null = null
@@ -135,20 +76,12 @@ export function setupAppLifecycle(): void {
       saveMainWindowState() // 硬退出补一次落盘
 
       cleanupCoreWatcher()
+      stopSSIDCheck()
 
-      if (process.platform !== 'darwin') {
-        disableSysProxySync()
-        sysProxyDisabled = true
-      }
+      disableSysProxySync()
+      sysProxyDisabled = true
 
-      const cleanupTasks: Promise<unknown>[] = [stopCoreForExit()]
-      if (process.platform === 'darwin') {
-        cleanupTasks.push(
-          triggerSysProxy(false, { helperTimeout: 750, force: true }).then(() => {
-            sysProxyDisabled = true
-          })
-        )
-      }
+      const cleanupTasks: Promise<unknown>[] = [stopCoreForExit(), stopMonitor()]
 
       // The native history writer has up to five seconds to drain on SIGINT.
       // Allow the normal six-second core shutdown budget and its SIGKILL
@@ -166,39 +99,6 @@ export function setupAppLifecycle(): void {
     // Keep the app and tray alive when lightweight tray mode destroys the renderer window.
   })
 
-  // Windows 注销/关机可能先触发窗口 session-end；复用同一清理 Promise，
-  // 避免与 powerMonitor.shutdown 重复执行普通、无界的核心和代理清理。
-  const onSessionEnd = async (): Promise<void> => {
-    await cleanupBeforeExit()
-    app.exit()
-  }
-
-  app.on('browser-window-created', (_event, window) => {
-    window.on('session-end', onSessionEnd)
-  })
-
-  // session-end 只发给窗口，powerMonitor 的 shutdown 在 Windows 上也不会触发。轻量模式销毁主窗口、
-  // 又没开悬浮窗时进程里没有任何窗口，关机后系统代理会一直开着，所以常驻一个隐藏窗口来接收它。
-  // Win7 版使用的 Electron 22 没有 BaseWindow，保持原有行为。
-  if (process.platform === 'win32' && typeof BaseWindow === 'function') {
-    app
-      .whenReady()
-      .then(() => {
-        sessionEndWindow = new BaseWindow({
-          show: false,
-          width: 1,
-          height: 1,
-          frame: false,
-          skipTaskbar: true,
-          focusable: false
-        })
-        sessionEndWindow.on('session-end', onSessionEnd)
-      })
-      .catch(() => {
-        // 创建失败只是少了这层兜底，有窗口时仍由窗口的 session-end 处理
-      })
-  }
-
   app.on('before-quit', async (e) => {
     e.preventDefault()
     await cleanupBeforeExit()
@@ -215,10 +115,6 @@ export function setupAppLifecycle(): void {
   // 并重新下发系统代理。此处不再单独注册监听器，否则多个 resume 处理器会互相叠加。
 
   app.on('will-quit', () => {
-    if (process.platform === 'darwin') {
-      process.off('SIGTERM', quitFromSignal)
-      process.off('SIGINT', quitFromSignal)
-    }
     if (!sysProxyDisabled) {
       disableSysProxySync()
     }

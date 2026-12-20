@@ -135,7 +135,7 @@ async function terminateProcess(pid: number): Promise<void> {
 // Best-effort check whether a PID is still alive without actually killing it.
 // process.kill(pid, 0) throws ESRCH when the process is gone and EPERM when
 // it is alive but owned by another user (we treat that as "alive, don't touch").
-function isPidAlive(pid: number): boolean {
+export function isPidAlive(pid: number): boolean {
   if (!Number.isFinite(pid) || pid <= 0) return false
   try {
     process.kill(pid, 0)
@@ -202,15 +202,6 @@ export async function cleanupUnixSockets(): Promise<void> {
   }
 }
 
-export async function validateWindowsPipeAccess(pipePath: string): Promise<void> {
-  try {
-    managerLogger.info(`Validating pipe access for: ${pipePath}`)
-    managerLogger.info(`Pipe validation completed for: ${pipePath}`)
-  } catch (error) {
-    managerLogger.error('Windows pipe validation failed:', error)
-  }
-}
-
 export async function waitForCoreReady(): Promise<void> {
   for (let i = 0; i < CORE_READY_MAX_RETRIES; i++) {
     try {
@@ -243,23 +234,18 @@ function normalizeProcessName(name: string): string {
     .toLowerCase()
 }
 
-export async function verifyProcessOwner(
+async function processNameMatches(
   pid: number,
-  expectedNames: readonly string[]
+  expectedNames: readonly string[],
+  timeout = 1000
 ): Promise<boolean> {
-  try {
-    process.kill(pid, 0)
-  } catch {
-    return false
-  }
-
   try {
     let processName = ''
     if (process.platform === 'win32') {
       const { stdout } = await execFilePromise(
         'tasklist',
         ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'],
-        { windowsHide: true, timeout: 1000 }
+        { windowsHide: true, timeout }
       )
       const match = stdout.match(/^"([^"]+)","(\d+)"/m)
       if (!match || parseInt(match[2], 10) !== pid) return false
@@ -267,7 +253,7 @@ export async function verifyProcessOwner(
     } else {
       const nameField = process.platform === 'darwin' ? 'ucomm=' : 'comm='
       const { stdout } = await execFilePromise('ps', ['-p', `${pid}`, '-o', nameField], {
-        timeout: 1000
+        timeout
       })
       processName = stdout.trim().split(/\r?\n/, 1)[0] || ''
     }
@@ -277,4 +263,30 @@ export async function verifyProcessOwner(
   } catch {
     return false
   }
+}
+
+export async function verifyProcessOwner(
+  pid: number,
+  expectedNames: readonly string[]
+): Promise<boolean> {
+  try {
+    process.kill(pid, 0)
+  } catch {
+    return false
+  }
+  return processNameMatches(pid, expectedNames)
+}
+
+// Windows 上非管理员进程对提权进程发信号（包括探测用的 signal 0）会得到 EPERM：进程还在，只是本进程管不了。
+// verifyProcessOwner 把它当成已退出，轻量模式留下的提权内核因此被当成「不是内核」跳过（#2322）
+export async function isInaccessibleCoreProcess(pid: number): Promise<boolean> {
+  if (process.platform !== 'win32') return false
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') return false
+  }
+  // 只在 EPERM 时才会走到这里；任务列表在繁忙的机器上可能超过 3 秒，超时就会漏判
+  return processNameMatches(pid, windowsCoreExecutables, 5000)
 }

@@ -1,5 +1,4 @@
 import { createConnection } from 'net'
-import path from 'path'
 import axios, { AxiosInstance } from 'axios'
 import WebSocket from 'ws'
 import { app } from 'electron'
@@ -10,15 +9,7 @@ import { tray } from '../resolve/tray'
 import { calcTraffic } from '../utils/calc'
 import { floatingWindow } from '../resolve/floatingWindow'
 import { createLogger } from '../utils/logger'
-import { mihomoWorkDir, mihomoWorkConfigPath } from '../utils/dirs'
-import { createMacCoreSnapshot } from './macos-snapshot'
-import {
-  MAC_HELPER_SOCKET,
-  isMacServiceActive,
-  macServiceHeaders,
-  macServiceRequest,
-  macServiceStatus
-} from './macos-service'
+import { mihomoWorkConfigPath } from '../utils/dirs'
 import { generateProfile, getRuntimeConfig } from './factory'
 import { syncControlDnsAfterApply } from './dnsOverrideGuard'
 import { getMihomoIpcPath, hasCoreProcess, restartCore } from './manager'
@@ -161,8 +152,8 @@ function createMihomoWebSocket(endpoint: string): {
   ipcPath: string
   wsUrl: string
 } {
-  const ipcPath = isMacServiceActive() ? MAC_HELPER_SOCKET : getMihomoIpcPath()
-  const wsUrl = `ws://localhost${isMacServiceActive() ? '/core' : ''}${endpoint}`
+  const ipcPath = getMihomoIpcPath()
+  const wsUrl = `ws://localhost${endpoint}`
 
   // Keep the named pipe path out of ws+unix URLs. URL parsing percent-encodes
   // non-ASCII Windows usernames, which changes the pipe name before ws connects.
@@ -170,8 +161,7 @@ function createMihomoWebSocket(endpoint: string): {
 
   return {
     ws: new WebSocket(wsUrl, {
-      createConnection: createIpcConnection,
-      headers: macServiceHeaders()
+      createConnection: createIpcConnection
     }),
     ipcPath,
     wsUrl
@@ -179,7 +169,7 @@ function createMihomoWebSocket(endpoint: string): {
 }
 
 export const getAxios = async (force: boolean = false): Promise<AxiosInstance> => {
-  const dynamicIpcPath = isMacServiceActive() ? MAC_HELPER_SOCKET : getMihomoIpcPath()
+  const dynamicIpcPath = getMihomoIpcPath()
 
   if (axiosIns && !force && currentIpcPath === dynamicIpcPath) {
     return axiosIns
@@ -189,8 +179,7 @@ export const getAxios = async (force: boolean = false): Promise<AxiosInstance> =
   mihomoApiLogger.info(`Creating axios instance with path: ${dynamicIpcPath}`)
 
   axiosIns = axios.create({
-    baseURL: `http://localhost${isMacServiceActive() ? '/core' : ''}`,
-    headers: macServiceHeaders(),
+    baseURL: 'http://localhost',
     proxy: false,
     socketPath: dynamicIpcPath,
     timeout: 15000
@@ -446,10 +435,6 @@ export const mihomoGroupDelay = async (group: string, url?: string): Promise<IMi
 }
 
 export const mihomoUpgradeUI = async (): Promise<void> => {
-  if (isMacServiceActive()) {
-    const { upgradeMacExternalUI } = await import('./macos-controller')
-    return await upgradeMacExternalUI()
-  }
   const instance = await getAxios()
   return await instance.post('/upgrade/ui')
 }
@@ -470,26 +455,7 @@ export const mihomoHotReloadConfig = async (): Promise<void> => {
   mihomoApiLogger.info(`hot reload config path: ${configPath}`)
   const instance = await getAxios()
   try {
-    if (isMacServiceActive()) {
-      const status = await macServiceStatus()
-      if (!status.workDir) throw new Error('Service work directory is unavailable')
-      const { getProfileItem } = await import('../config')
-      const secret = (await getProfileItem(current))?.ageSecretKey
-      const snapshot = await createMacCoreSnapshot(
-        mihomoWorkDir(),
-        path.resolve(configPath),
-        status.workDir,
-        secret,
-        status.dataMigrated
-      )
-      await macServiceRequest('/v1/core/config', snapshot, 60000)
-      const { rememberMacResources } = await import('./macos-resources')
-      rememberMacResources(snapshot)
-      const { startMacExternalController } = await import('./macos-controller')
-      await startMacExternalController(path.dirname(configPath))
-    } else {
-      await instance.put('/configs?force=true', { path: configPath })
-    }
+    await instance.put('/configs?force=true', { path: configPath })
   } catch (error) {
     if (hasCoreProcess()) throw error
     mihomoApiLogger.warn('Core exited before hot reload completed, restarting core', error)
@@ -542,6 +508,7 @@ export const stopMihomoTraffic = (): void => {
 }
 
 const mihomoTraffic = async (): Promise<void> => {
+  if (trafficStream.ws) return
   const generation = beginStreamConnection(trafficStream)
   if (generation === null) return
 
@@ -560,14 +527,12 @@ const mihomoTraffic = async (): Promise<void> => {
       // 抛出并变成未捕获的 Promise rejection（其余三条流都已在 try 内解析）。
       const json = JSON.parse(data) as IMihomoTrafficInfo
       mainWindow?.webContents.send('mihomoTraffic', json)
-      if (process.platform !== 'linux') {
-        tray?.setToolTip(
-          '↑' +
-            `${calcTraffic(json.up)}/s`.padStart(9) +
-            '\n↓' +
-            `${calcTraffic(json.down)}/s`.padStart(9)
-        )
-      }
+      tray?.setToolTip(
+        '↑' +
+          `${calcTraffic(json.up)}/s`.padStart(9) +
+          '\n↓' +
+          `${calcTraffic(json.down)}/s`.padStart(9)
+      )
       floatingWindow?.webContents.send('mihomoTraffic', json)
     } catch {
       // ignore
@@ -694,9 +659,7 @@ const mihomoConnections = async (): Promise<void> => {
     connectionsStream.retry = MAX_RETRY
     try {
       const info = JSON.parse(data) as IMihomoConnectionsInfo
-      if (__LEGACY_BUILD__ || mainWindow?.isVisible()) {
-        mainWindow?.webContents.send('mihomoConnections', info)
-      }
+      mainWindow?.webContents.send('mihomoConnections', info)
     } catch {
       // ignore
     }
@@ -746,7 +709,7 @@ export async function getTrayIconStatus(): Promise<'white' | 'blue' | 'green' | 
 }
 
 function needsTrayTraffic(config: IAppConfig): boolean {
-  return process.platform !== 'linux' && config.showTraffic === true
+  return config.showTraffic === true
 }
 
 let uiStreamRevision = 0

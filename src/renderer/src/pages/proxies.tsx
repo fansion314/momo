@@ -70,6 +70,7 @@ import DeleteResourceButton from '@renderer/components/local/delete-resource-but
 import SortableGroup from '@renderer/components/proxies/sortable-group'
 import { toast } from '@renderer/components/base/toast'
 import type { LocalObject } from '../../../shared/local-config'
+import { DEFAULT_DELAY_TEST_CONCURRENCY } from '../../../shared/appConfig'
 
 const GROUP_EXPAND_STATE_KEY = 'proxy_group_expand_state'
 const EMPTY_GROUPS: IMihomoMixedGroup[] = []
@@ -180,7 +181,8 @@ const Proxies: React.FC = () => {
   const { mode = 'rule' } = controledMihomoConfig || {}
   const { groups: groupData, mutate, showHidden, setShowHidden } = useGroups()
   const { appConfig, patchAppConfig } = useAppConfig()
-  const { isLocalActive: localMode } = useActiveProfile()
+  const { currentProfileItem, isLocalActive: localMode } = useActiveProfile()
+  const currentProfileId = currentProfileItem?.id
   const [editMode, setEditMode] = useState(false)
   const editing = localMode && editMode
   const [editingGroup, setEditingGroup] = useState<string>()
@@ -194,6 +196,12 @@ const Proxies: React.FC = () => {
     error: localError,
     mutate: mutateLocal
   } = useSWR(editing ? 'getLocalConfig' : null, () => getLocalConfig())
+  useEffect(() => {
+    if (!editing) return
+    return window.electron.ipcRenderer.on('localConfigUpdated', () => {
+      void mutateLocal()
+    })
+  }, [editing, mutateLocal])
   const { configuredGroups, groupConfigError } = useMemo(() => {
     if (!localState) return { configuredGroups: [] }
     try {
@@ -267,12 +275,11 @@ const Proxies: React.FC = () => {
     }
   }
   useEffect(() => {
-    if (!localMode) {
-      setEditMode(false)
-      setEditingGroup(undefined)
-      setCreatingGroup(false)
-    }
-  }, [localMode])
+    setEditMode(false)
+    setEditingGroup(undefined)
+    setCreatingGroup(false)
+    setGroupOrder(undefined)
+  }, [localMode, currentProfileId])
 
   const {
     proxyDisplayMode = 'simple',
@@ -280,7 +287,7 @@ const Proxies: React.FC = () => {
     autoCloseConnection = true,
     autoCloseConnectionOnlyGroup = false,
     proxyCols = 'auto',
-    delayTestConcurrency = 50
+    delayTestConcurrency = DEFAULT_DELAY_TEST_CONCURRENCY
   } = appConfig || {}
 
   const [cols, setCols] = useState(1)
@@ -531,7 +538,7 @@ const Proxies: React.FC = () => {
           runningList.splice(runningList.indexOf(running), 1)
         })
         runningList.push(running)
-        if (runningList.length >= (delayTestConcurrency || 50)) {
+        if (runningList.length >= (delayTestConcurrency || DEFAULT_DELAY_TEST_CONCURRENCY)) {
           await Promise.race(runningList)
         }
       }

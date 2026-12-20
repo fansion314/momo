@@ -51,7 +51,7 @@ export const defaultConfig: IAppConfig = {
   trafficHistoryRetentionDays: 30,
   autoQuitWithoutCore: false,
   autoQuitWithoutCoreDelay: 60,
-  autoQuitWithoutCoreMode: 'tray',
+  autoQuitWithoutCoreMode: 'core',
   proxyDisplayMode: 'simple',
   proxyDisplayOrder: 'default',
   autoCheckUpdate: false,

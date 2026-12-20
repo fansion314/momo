@@ -16,7 +16,9 @@ const h = vi.hoisted(() => ({
   legacyElectron: false,
   disableSysProxySync: vi.fn(),
   stopCoreForExit: vi.fn(),
-  closeTrafficUsage: vi.fn()
+  stopSSIDCheck: vi.fn(),
+  closeTrafficUsage: vi.fn(),
+  stopMonitor: vi.fn()
 }))
 
 vi.mock('electron', async () => {
@@ -51,7 +53,9 @@ vi.mock('./sys/sysproxy', () => ({
   triggerSysProxy: vi.fn(() => Promise.resolve()),
   disableSysProxySync: h.disableSysProxySync
 }))
+vi.mock('./sys/ssid', () => ({ stopSSIDCheck: h.stopSSIDCheck }))
 vi.mock('./traffic/recorder', () => ({ closeTrafficUsage: h.closeTrafficUsage }))
+vi.mock('./resolve/trafficMonitor', () => ({ stopMonitor: h.stopMonitor }))
 vi.mock('./utils/dirs', () => ({
   exePath: () => 'C:\\Clash Party\\Clash Party.exe',
   appConfigPath: () => h.configPath
@@ -74,7 +78,9 @@ beforeEach(() => {
   h.legacyElectron = false
   h.disableSysProxySync.mockReset()
   h.stopCoreForExit.mockReset().mockResolvedValue(undefined)
+  h.stopSSIDCheck.mockReset()
   h.closeTrafficUsage.mockReset().mockResolvedValue(undefined)
+  h.stopMonitor.mockReset().mockResolvedValue(undefined)
 })
 
 afterEach(() => {
@@ -85,59 +91,28 @@ afterEach(() => {
   Object.defineProperty(process, 'platform', { value: originalPlatform })
 })
 
-describe('Windows session end', () => {
-  it('keeps a hidden window so shutdown is noticed even with no other window open', async () => {
-    // Lightweight tray mode destroys the main window; with the floating window off,
-    // no BrowserWindow exists to receive session-end.
-    await setup('win32')
-
-    expect(h.windows).toHaveLength(1)
-    expect(h.windows[0].options).toMatchObject({
-      show: false,
-      skipTaskbar: true,
-      focusable: false
-    })
-
-    h.windows[0].window.emit('session-end')
-    // Windows may end the process as soon as the handler returns, so the proxy has to be
-    // turned off synchronously.
-    expect(h.disableSysProxySync).toHaveBeenCalledTimes(1)
-
-    await vi.waitFor(() => expect(h.app.exit).toHaveBeenCalled())
+describe('Linux shutdown cleanup', () => {
+  it('cleans up core, proxy, SSID, and traffic monitor before exit', async () => {
+    await setup('linux')
+    const event = { preventDefault: vi.fn() }
+    h.app.emit('before-quit', event)
+    expect(event.preventDefault).toHaveBeenCalledOnce()
+    expect(h.disableSysProxySync).toHaveBeenCalledOnce()
+    await vi.waitFor(() => expect(h.app.exit).toHaveBeenCalledOnce())
     expect(h.stopCoreForExit).toHaveBeenCalledTimes(1)
+    expect(h.stopSSIDCheck).toHaveBeenCalledTimes(1)
+    expect(h.stopMonitor).toHaveBeenCalledTimes(1)
   })
 
-  it('cleans up once when both a BrowserWindow and the hidden window get session-end', async () => {
-    await setup('win32')
-    const browserWindow = new EventEmitter()
-    h.app.emit('browser-window-created', {}, browserWindow)
-
-    browserWindow.emit('session-end')
-    h.windows[0].window.emit('session-end')
-
-    expect(h.disableSysProxySync).toHaveBeenCalledTimes(1)
-    await vi.waitFor(() => expect(h.app.exit).toHaveBeenCalled())
-    expect(h.stopCoreForExit).toHaveBeenCalledTimes(1)
+  it('runs the same cleanup for a Linux shutdown notification', async () => {
+    await setup('linux')
+    h.powerMonitor.emit('shutdown')
+    await vi.waitFor(() => expect(h.app.exit).toHaveBeenCalledOnce())
+    expect(h.disableSysProxySync).toHaveBeenCalledOnce()
+    expect(h.stopCoreForExit).toHaveBeenCalledOnce()
+    expect(h.stopSSIDCheck).toHaveBeenCalledOnce()
+    expect(h.stopMonitor).toHaveBeenCalledOnce()
   })
-
-  it('still handles BrowserWindow session-end on an Electron without BaseWindow', async () => {
-    h.legacyElectron = true
-    await setup('win32')
-    expect(h.windows).toHaveLength(0)
-
-    const browserWindow = new EventEmitter()
-    h.app.emit('browser-window-created', {}, browserWindow)
-    browserWindow.emit('session-end')
-    expect(h.disableSysProxySync).toHaveBeenCalledTimes(1)
-  })
-
-  it.each(['darwin', 'linux'] as const)(
-    'does not create the hidden window on %s',
-    async (platform) => {
-      await setup(platform)
-      expect(h.windows).toHaveLength(0)
-    }
-  )
 })
 
 describe('hardware acceleration setting', () => {

@@ -4,7 +4,6 @@ import path from 'path'
 import { mihomoWorkDir, mihomoTestDir } from '../utils/dirs'
 import { managerLogger } from '../utils/logger'
 import { downloadGitHubAsset } from '../utils/github'
-import { isMacServiceActive, macServiceRequest } from './macos-service'
 
 const MODEL_FILE = 'Model.bin'
 
@@ -70,8 +69,7 @@ export async function syncSmartModelToTestDir(): Promise<void> {
 }
 
 export async function getSmartModelStatus(local = false): Promise<ISmartModelStatus> {
-  if (!local && isMacServiceActive())
-    return await macServiceRequest<ISmartModelStatus>('/v1/core/model')
+  void local
   const target = path.join(mihomoWorkDir(), MODEL_FILE)
   try {
     const stats = await stat(target)
