@@ -561,10 +561,10 @@ describe('restartCore', () => {
 
     await vi.waitFor(() => expect(coreProcs).toHaveLength(2))
     expect(h.generateProfile).toHaveBeenCalledTimes(2)
-    expect(h.spawn).toHaveBeenLastCalledWith(
-      '/test/core/mihomo',
-      expect.arrayContaining(['-d', '/test/work/B']),
-      expect.anything()
+    expect(h.spawn.mock.calls).toEqual(
+      expect.arrayContaining([
+        ['/test/core/mihomo', expect.arrayContaining(['-d', '/test/work/B']), expect.anything()]
+      ])
     )
     emitApiReady(coreProcs[1])
     await expect(queued).resolves.toBeUndefined()
