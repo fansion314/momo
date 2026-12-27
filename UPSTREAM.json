@@ -1,13 +1,13 @@
 {
   "repository": "https://github.com/vernesong/mihomo.git",
   "branch": "Alpha",
-  "commit": "cdd2e4032ec8210f9d900a3fa5833cde29952cab",
-  "history": "MetaCubeX v1.19.35 -> vernesong/Alpha snapshot cdd2e4032ec8210f9d900a3fa5833cde29952cab -> local Momo patches; preserve smart and fork features",
-  "version": "1.19.35",
+  "commit": "71d02689cfa8433d97fcdf1107924784200da3f2",
+  "history": "MetaCubeX v1.19.36 -> vernesong/Alpha snapshot 71d02689cfa8433d97fcdf1107924784200da3f2 -> local Momo patches; preserve smart and fork features",
+  "version": "1.19.36",
   "version_reference": {
     "repository": "https://github.com/MetaCubeX/mihomo.git",
-    "tag": "v1.19.35",
-    "commit": "af0c8cd6fe314e01cad8bb6bfbe3df717262a1a0",
-    "relationship": "ancestor of snapshot; snapshot includes 503 subsequent commits including smart changes"
+    "tag": "v1.19.36",
+    "commit": "d3dadabf36a8bc9b957f3b023e2b41d47cc17cd0",
+    "relationship": "ancestor of snapshot; snapshot includes 514 subsequent commits including smart changes"
   }
 }
