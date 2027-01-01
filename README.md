@@ -1,6 +1,6 @@
 # Mihomomo
 
-Mihomomo 是 Clash Momo 使用的代理内核，基于 [Mihomo Smart](https://github.com/vernesong/mihomo) 和 [Mihomo](https://github.com/MetaCubeX/mihomo) 上游维护；本项目与 MetaCubeX 无关联。当前发布目标为 **Arch Linux x86_64 和 Windows 10/11 x64**。macOS 已停止维护和 Homebrew 分发，历史 Release 保留。
+Mihomomo 是 Clash Momo 使用的代理内核，基于 [Mihomo Smart](https://github.com/vernesong/mihomo) 和 [Mihomo](https://github.com/MetaCubeX/mihomo) 上游维护；本项目与 MetaCubeX 无关联。仅维护和发布 **Arch Linux x86_64** 版本。macOS 和 Windows 已停止维护，历史 Release 保留。
 
 ## 安装与使用
 
@@ -13,14 +13,6 @@ mihomomo -v
 ```
 
 软件包提供 `/usr/bin/mihomomo`。安装和升级时使用 `setcap` 授予 `cap_net_admin`、`cap_net_raw` 和 `cap_net_bind_service`，不设置 setuid。图形客户端可安装 `clash-momo` 并运行同名命令。
-
-### Windows x64
-
-Windows ZIP 从 GitHub Release 下载，解压后可直接运行 `mihomomo.exe -d <配置目录>`。Clash Momo 的 Windows 安装包与便携 ZIP 均已内置精确配套内核，无需单独安装；Windows 不接入 fansionia packages。TUN 驱动由现有 sing-tun 依赖内嵌，启用时需要管理员权限。ZIP 包含 GPL 许可、来源提交与内核 SHA-256 清单，发布附件另附 SHA-256。
-
-`-4` 撤回 Tizi 团购订阅，保留流量历史、Smart和普通订阅。旧账户及账本不删除，实验代码保存在 `codex/experimental-tizi-mihomomo`；历史 Release 保持原样。
-
-Windows 原生 CI 使用窄测试路由与本地 HTTP mock 验证 TUN 通信和清理，并验证真实代理请求、中文/空格/井号路径、历史持久化与进程正常退出。UAC 确认和取消属于客户端交互验收，不能由管理员 runner 代替。
 
 ## 流量历史与 Smart
 
