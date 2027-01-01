@@ -51,7 +51,7 @@ jobs:
       image: archlinux:latest
       options: --cap-add=NET_ADMIN --cap-add=NET_RAW --cap-add=NET_BIND_SERVICE
     steps:
-      - run: pacman -Syu --noconfirm base-devel git nodejs pnpm unzip curl sudo libcap electron
+      - run: pacman -Syu --noconfirm base-devel git nodejs pnpm libatomic unzip curl sudo libcap electron
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ needs.resolve.outputs.commit }}
