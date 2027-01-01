@@ -1,4 +1,4 @@
-name: Release mihomomo for Arch, macOS and Windows
+name: Release mihomomo for Arch and Windows
 on:
   push:
     tags: ['mihomomo-v*']
@@ -95,8 +95,7 @@ jobs:
           python3 packaging/arch/sign.py directory dist --tag "$TAG"
           (cd dist && for package in *.pkg.tar.zst; do sha256sum "$package" > "$package.sha256"; done)
           version=${TAG#mihomomo-v}
-          revision=$(python3 -c 'import json;print(json.load(open("packaging/macos/release.json"))["revision"])')
-          for file in "mihomomo-${version}-x86_64.pkg.tar.zst" "mihomomo-${version}-macos-arm64-r${revision}.tar.gz" "mihomomo-${version}-windows-x64.zip"; do
+          for file in "mihomomo-${version}-x86_64.pkg.tar.zst" "mihomomo-${version}-windows-x64.zip"; do
             test -s "dist/$file"
             test -s "dist/$file.sha256"
           done
@@ -117,4 +116,4 @@ jobs:
       - name: Dispatch package distribution
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
-        run: gh workflow run downstream.yml -R fansion314/packages --ref main -f project=mihomomo -f platform=all
+        run: gh workflow run downstream.yml -R fansion314/packages --ref main -f project=mihomomo -f platform=arch
